@@ -179,38 +179,98 @@ extension View {
 
 // MARK: - Right-Click Detector Overlay (Transparent to Left-Clicks & Drags)
 
+// Scroll views need a detector over the entire viewport for empty space.
+// Route through the live, clipped item views first, even when that detector
+// is above them in AppKit's hit-test order. Each canvas has its own targets.
+@MainActor
+private final class CanvasRightClickTargets {
+    let items = NSHashTable<RightClickDetectorNSView>.weakObjects()
+
+    func item(at event: NSEvent) -> RightClickDetectorNSView? {
+        guard let window = event.window else { return nil }
+        return items.allObjects.first { item in
+            guard item.window === window && !item.isHiddenOrHasHiddenAncestor else { return false }
+            let point = item.convert(event.locationInWindow, from: nil)
+            return item.bounds.contains(point) && item.visibleRect.contains(point)
+        }
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var canvasRightClickTargets: CanvasRightClickTargets? = nil
+}
+
+private struct CanvasRightClickModifier: ViewModifier {
+    @State private var targets = CanvasRightClickTargets()
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .overlay { RightClickHandlerOverlay(isCanvas: true, onRightClick: action) }
+            .environment(\.canvasRightClickTargets, targets)
+    }
+}
+
+extension View {
+    func onCanvasRightClick(_ action: @escaping () -> Void) -> some View {
+        modifier(CanvasRightClickModifier(action: action))
+    }
+}
+
 struct RightClickHandlerOverlay: NSViewRepresentable {
-    let onRightClick: () -> Void
+    @Environment(\.canvasRightClickTargets) private var targets
+    let isCanvas: Bool
+    let onRightClick: (CGPoint) -> Void
+
+    init(isCanvas: Bool = false, onRightClick: @escaping () -> Void) {
+        self.isCanvas = isCanvas
+        self.onRightClick = { _ in onRightClick() }
+    }
+
+    init(atPoint: @escaping (CGPoint) -> Void) {
+        isCanvas = false
+        onRightClick = atPoint
+    }
 
     func makeNSView(context: Context) -> RightClickDetectorNSView {
-        let view = RightClickDetectorNSView()
-        view.onRightClick = onRightClick
-        return view
+        RightClickDetectorNSView()
     }
 
     func updateNSView(_ nsView: RightClickDetectorNSView, context: Context) {
         nsView.onRightClick = onRightClick
+        nsView.canvasTargets = isCanvas ? targets : nil
+        nsView.itemRegistry = isCanvas ? nil : targets
     }
 }
 
 final class RightClickDetectorNSView: NSView {
-    var onRightClick: (() -> Void)?
+    override var isFlipped: Bool { true }
+    var onRightClick: ((CGPoint) -> Void)?
+    fileprivate weak var canvasTargets: CanvasRightClickTargets?
+    fileprivate weak var itemRegistry: CanvasRightClickTargets? {
+        didSet {
+            guard oldValue !== itemRegistry else { return }
+            oldValue?.items.remove(self)
+            itemRegistry?.items.add(self)
+        }
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let event = NSApp.currentEvent else { return nil }
         let isRightClick = event.type == .rightMouseDown
             || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
-        guard isRightClick else { return nil }
+        guard isRightClick, bounds.contains(convert(point, from: superview)) else { return nil }
         return super.hitTest(point)
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        onRightClick?()
+        let target = canvasTargets?.item(at: event) ?? self
+        target.onRightClick?(target.convert(event.locationInWindow, from: nil))
     }
 
     override func mouseDown(with event: NSEvent) {
         if event.modifierFlags.contains(.control) {
-            onRightClick?()
+            rightMouseDown(with: event)
         } else {
             super.mouseDown(with: event)
         }

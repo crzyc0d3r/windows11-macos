@@ -48,9 +48,40 @@ public actor ThumbnailProvider {
     public static let shared = ThumbnailProvider()
 
     private let cache = ThumbnailMemoryCache()
+    private let folderPreviewKinds = NSCache<NSString, NSString>()
     private var inFlightTasks: [String: Task<CGImage?, Never>] = [:]
 
-    public init() {}
+    public init() {
+        folderPreviewKinds.countLimit = 512
+    }
+
+    /// Peek at one visible child on a local volume. Only the file type is
+    /// needed to draw its icon, so don't load the document or walk the tree.
+    func folderPreviewKind(for item: FileItem) -> FileKind? {
+        guard !Task.isCancelled, item.isDirectory, !item.isPackage, !item.isSymlink,
+              item.childCount != 0, item.url.isFileURL else { return nil }
+        let key = item.thumbnailKey as NSString
+        if let cached = folderPreviewKinds.object(forKey: key) {
+            return FileKind(rawValue: cached as String)
+        }
+        guard let volume = try? item.url.resourceValues(forKeys: [.volumeIsLocalKey, .isUbiquitousItemKey]),
+              volume.volumeIsLocal == true, volume.isUbiquitousItem != true,
+              let children = FileManager.default.enumerator(
+                  at: item.url, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                  options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants, .skipsPackageDescendants]
+              ) else { return nil }
+
+        var result: FileKind?
+        if let child = children.nextObject() as? URL,
+           let metadata = try? child.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+           metadata.isRegularFile == true, metadata.isSymbolicLink != true {
+            result = FileSystemService.classifyKind(
+                url: child, isDirectory: false, isPackage: false, isSymlink: false
+            )
+        }
+        folderPreviewKinds.setObject((result?.rawValue ?? "") as NSString, forKey: key)
+        return result
+    }
 
     /// Synchronous cache lookup + fast `CGImageSource` preview for local image files.
     /// Ensures offscreen `NSWindow` snapshots render crisp image thumbnails immediately.
@@ -110,6 +141,11 @@ public actor ThumbnailProvider {
                 return fast
             }
 
+            // Quick Look renders a delimited text file as a nearly empty page.
+            // Keep the spreadsheet icon in the grid. The Preview pane can still read it.
+            if kind == .spreadsheet && ["csv", "tsv"].contains(item.fileExtension.lowercased()) {
+                return nil
+            }
             guard Self.supportsQuickLookThumbnail(kind: kind) else {
                 return nil
             }
@@ -145,6 +181,7 @@ public actor ThumbnailProvider {
 
     public func clearCache() {
         cache.removeAll()
+        folderPreviewKinds.removeAllObjects()
     }
 
     private nonisolated static func pixelBucket(for size: CGFloat) -> Int {

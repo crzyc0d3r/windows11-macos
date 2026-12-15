@@ -4,8 +4,7 @@ import FileExplorerDesign
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Windows 11 24H2 Address Bar row (~44px tall), positioned directly below `TabBarView`
-/// and above `CommandBarView`, sharing the active tab's surface color.
+/// The address row shares its surface with the active tab.
 struct AddressBarRowView: View {
     let store: ExplorerStore
 
@@ -18,17 +17,20 @@ struct AddressBarRowView: View {
     @FocusState private var isPathFieldFocused: Bool
     @FocusState private var isSearchFieldFocused: Bool
 
-    private let rowHeight: CGFloat = 44
-
     var body: some View {
-        HStack(spacing: 8) {
-            navigationCluster
-            breadcrumbAddressPill
-                .frame(maxWidth: .infinity)
-            searchBox
+        GeometryReader { row in
+            HStack(spacing: 8) {
+                navigationCluster
+                    .padding(.trailing, 6)
+                breadcrumbAddressPill
+                    .frame(maxWidth: .infinity)
+                searchBox
+                    .frame(width: min(560, max(190, (row.size.width / 4).rounded())))
+            }
+            .padding(.horizontal, 11)
+            .frame(height: row.size.height)
         }
-        .padding(.horizontal, 10)
-        .frame(height: rowHeight)
+        .frame(height: 48)
         .background(theme.activeTabAndAddressSurface)
         .overlay(alignment: .bottom) {
             Rectangle()
@@ -57,9 +59,11 @@ struct AddressBarRowView: View {
     // MARK: - Left Navigation Cluster
 
     private var navigationCluster: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 16) {
             ChromeIconButton(
                 systemName: "arrow.left",
+                size: 32,
+                iconSize: 14,
                 isEnabled: store.activeTab.canGoBack,
                 tooltip: "Back (⌘[)"
             ) {
@@ -68,16 +72,18 @@ struct AddressBarRowView: View {
 
             ChromeIconButton(
                 systemName: "arrow.right",
+                size: 32,
+                iconSize: 14,
                 isEnabled: store.activeTab.canGoForward,
                 tooltip: "Forward (⌘])"
             ) {
                 store.goForward()
             }
 
-            recentLocationsMenu
-
             ChromeIconButton(
                 systemName: "arrow.up",
+                size: 32,
+                iconSize: 14,
                 isEnabled: store.activeTab.canGoUp,
                 tooltip: upTooltip
             ) {
@@ -86,6 +92,8 @@ struct AddressBarRowView: View {
 
             ChromeIconButton(
                 systemName: "arrow.clockwise",
+                size: 32,
+                iconSize: 14,
                 isEnabled: true,
                 tooltip: "Refresh (⌘R)"
             ) {
@@ -95,14 +103,8 @@ struct AddressBarRowView: View {
     }
 
     private var upTooltip: String {
-        switch store.activeTab.location {
-        case .folder(let url):
-            let parent = url.deletingLastPathComponent()
-            let title = parent.path == "/" ? "Macintosh HD" : parent.lastPathComponent
-            return "Up to \(title) (⌘↑)"
-        default:
-            return "Up (⌘↑)"
-        }
+        guard let destination = store.upDestination else { return "Up (⌘↑)" }
+        return "Up to \(destination.displayTitle) (⌘↑)"
     }
 
     private var recentLocationsMenu: some View {
@@ -154,30 +156,43 @@ struct AddressBarRowView: View {
                 }
             }
         } label: {
-            Image(systemName: "chevron.down")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(theme.palette.textSecondary)
-                .frame(width: 18, height: 28)
+            Image(systemName: locationSymbol)
+                .font(.system(size: 14, weight: .light))
+                .foregroundStyle(theme.palette.textPrimary.opacity(0.9))
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .accessibilityLabel("Recent locations")
         .help("Recent locations")
+    }
+
+    private var locationSymbol: String {
+        switch store.activeTab.location {
+        case .home: return "house"
+        case .gallery: return "photo.on.rectangle"
+        case .recycleBin: return "trash"
+        case .network: return "network"
+        case .search: return "magnifyingglass"
+        case .folder, .thisPC: return "desktopcomputer"
+        }
+    }
+
+    private func fieldSurface(focused: Bool) -> some View {
+        RoundedRectangle(cornerRadius: theme.cornerRadiusSmall, style: .continuous)
+            .fill(theme.inputFill)
+            .overlay(alignment: .bottom) {
+                if focused {
+                    Capsule().fill(theme.palette.accentBlue).frame(height: 2)
+                }
+            }
     }
 
     // MARK: - Center Breadcrumb Address Pill
 
     private var breadcrumbAddressPill: some View {
         ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(theme.inputFill)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(
-                            store.isEditingPath ? theme.palette.accentBlue : theme.palette.borderSubtle,
-                            lineWidth: store.isEditingPath ? 1.5 : 1
-                        )
-                )
+            fieldSurface(focused: store.isEditingPath)
 
             if store.isEditingPath {
                 editablePathField
@@ -202,15 +217,13 @@ struct AddressBarRowView: View {
                     }
 
                 HStack(spacing: 1) {
-                    FluentIconView(
-                        kind: FluentIconKind(
-                            locationIcon: store.activeTab.location.iconKind,
-                            isTrashEmpty: store.isTrashEmpty
-                        ),
-                        size: 16
-                    )
-                    .padding(.leading, 8)
-                    .padding(.trailing, 4)
+                    recentLocationsMenu
+                        .frame(width: 40)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(theme.palette.textPrimary.opacity(0.9))
+                        .frame(width: 20)
+                        .accessibilityHidden(true)
 
                     if !layout.overflowSegments.isEmpty {
                         overflowAncestorsButton(segments: layout.overflowSegments)
@@ -265,12 +278,12 @@ struct AddressBarRowView: View {
     ) -> (overflowSegments: [BreadcrumbSegment], visibleSegments: [BreadcrumbSegment]) {
         guard !segments.isEmpty else { return ([], []) }
 
-        let iconAndPadding: CGFloat = 34
+        let iconAndPadding: CGFloat = 62
         let trailingBuffer: CGFloat = 24
         let overflowButtonWidth: CGFloat = 26
-        let chevronWidth: CGFloat = 18
+        let chevronWidth: CGFloat = 20
 
-        let font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        let font = NSFont.systemFont(ofSize: 13, weight: .regular)
         let segmentWidths: [CGFloat] = segments.enumerated().map { index, segment in
             let textWidth = ceil((segment.title as NSString).size(withAttributes: [.font: font]).width)
             let buttonWidth = textWidth + 14
@@ -317,7 +330,7 @@ struct AddressBarRowView: View {
             store.navigate(to: segment.location)
         } label: {
             Text(segment.title)
-                .font(.system(size: 12.5, weight: .regular))
+                .font(.system(size: 13, weight: .regular))
                 .foregroundStyle(theme.palette.textPrimary)
                 .lineLimit(1)
                 .padding(.horizontal, 6)
@@ -363,15 +376,16 @@ struct AddressBarRowView: View {
             openPopoverSegmentID = isOpen ? nil : segment.id
         } label: {
             Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(theme.palette.textSecondary)
-                .frame(width: 16, height: 22)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(theme.palette.textPrimary.opacity(0.9))
+                .frame(width: 20, height: 24)
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(isOpen ? theme.palette.hoverFill : .clear)
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Locations in \(segment.title)")
         .popover(
             isPresented: Binding(
                 get: { openPopoverSegmentID == segment.id },
@@ -397,18 +411,14 @@ struct AddressBarRowView: View {
     private var editablePathField: some View {
         let suggestions = ChromeFilesystemHelper.pathSuggestions(for: editedPath, store: store)
         return HStack(spacing: 6) {
-            FluentIconView(
-                kind: FluentIconKind(
-                    locationIcon: store.activeTab.location.iconKind,
-                    isTrashEmpty: store.isTrashEmpty
-                ),
-                size: 16
-            )
-            .padding(.leading, 8)
+            Image(systemName: locationSymbol)
+                .font(.system(size: 14, weight: .light))
+                .foregroundStyle(theme.palette.textPrimary)
+                .padding(.leading, 12)
 
             TextField("Enter path or location", text: $editedPath)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(.system(size: 13))
                 .foregroundStyle(theme.palette.textPrimary)
                 .focused($isPathFieldFocused)
                 .onSubmit {
@@ -481,7 +491,7 @@ struct AddressBarRowView: View {
         case .gallery:
             return [BreadcrumbSegment(id: "gallery", title: "Gallery", location: .gallery, folderURL: nil)]
         case .thisPC:
-            return [BreadcrumbSegment(id: "thispc", title: "This Mac", location: .thisPC, folderURL: nil)]
+            return [BreadcrumbSegment(id: "thispc", title: ExplorerLocation.thisPC.displayTitle, location: .thisPC, folderURL: nil)]
         case .recycleBin:
             return [BreadcrumbSegment(id: "trash", title: "Trash", location: .recycleBin, folderURL: nil)]
         case .network:
@@ -498,20 +508,24 @@ struct AddressBarRowView: View {
     }
 
     private func folderSegments(for url: URL) -> [BreadcrumbSegment] {
-        let std = url.standardizedFileURL
+        // Start at the mounted volume, so external drives appear directly in
+        // This PC. Compare entire components to distinguish similarly named drives.
+        let components = url.standardizedFileURL.pathComponents
+        let volume = store.volumes
+            .filter { components.starts(with: $0.url.pathComponents) }
+            .max { $0.url.pathComponents.count < $1.url.pathComponents.count }
+        var runningURL = volume?.url ?? URL(fileURLWithPath: "/")
         var segments: [BreadcrumbSegment] = [
-            BreadcrumbSegment(id: "thispc-root", title: "This Mac", location: .thisPC, folderURL: nil),
+            BreadcrumbSegment(id: "thispc-root", title: ExplorerLocation.thisPC.displayTitle, location: .thisPC, folderURL: nil),
             BreadcrumbSegment(
-                id: "folder-/",
-                title: "Macintosh HD",
-                location: .folder(URL(fileURLWithPath: "/")),
-                folderURL: URL(fileURLWithPath: "/")
+                id: "folder-\(runningURL.path)",
+                title: volume?.name ?? ExplorerLocation.folder(runningURL).displayTitle,
+                location: .folder(runningURL),
+                folderURL: runningURL
             )
         ]
 
-        let components = std.pathComponents.filter { $0 != "/" }
-        var runningURL = URL(fileURLWithPath: "/")
-        for component in components {
+        for component in components.dropFirst(runningURL.pathComponents.count) {
             runningURL = runningURL.appendingPathComponent(component, isDirectory: true)
             segments.append(
                 BreadcrumbSegment(
@@ -541,13 +555,13 @@ struct AddressBarRowView: View {
         }()
 
         return HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(theme.palette.textSecondary)
-
-            TextField("Search \(store.activeTab.title)", text: searchBinding)
+            TextField(
+                "Search \(store.activeTab.title)",
+                text: searchBinding,
+                prompt: Text("Search \(store.activeTab.title)").foregroundColor(theme.palette.textPrimary.opacity(0.80))
+            )
                 .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
+                .font(.system(size: 13))
                 .foregroundStyle(theme.palette.textPrimary)
                 .focused($isSearchFieldFocused)
                 .onSubmit {
@@ -573,20 +587,28 @@ struct AddressBarRowView: View {
                 }
                 .help("Clear search")
             }
+
+            Button {
+                if store.activeSearchText.isEmpty {
+                    isSearchFieldFocused = true
+                } else {
+                    store.performSearch(query: store.activeSearchText)
+                }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(theme.palette.textPrimary.opacity(0.9))
+                    .frame(width: 22, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Search")
+            .help("Search")
         }
-        .padding(.horizontal, 10)
-        .frame(minWidth: 220, idealWidth: 250, maxWidth: 280, minHeight: 32, maxHeight: 32)
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(theme.inputFill)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(
-                    isSearchFieldFocused ? theme.palette.accentBlue : theme.palette.borderSubtle,
-                    lineWidth: isSearchFieldFocused ? 1.5 : 1
-                )
-        )
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .frame(height: 32)
+        .background(fieldSurface(focused: isSearchFieldFocused))
     }
 }
 
@@ -667,7 +689,7 @@ private struct SiblingFoldersPopover: View {
                 FolderChoice(
                     url: $0.url,
                     name: $0.name,
-                    iconKind: $0.volumeKind == .externalDrive ? .externalDrive : .hardDrive
+                    iconKind: $0.volumeKind.iconKind
                 )
             }
             for pinned in store.pinnedFolders {

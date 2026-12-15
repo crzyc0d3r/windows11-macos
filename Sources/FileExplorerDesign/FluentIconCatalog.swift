@@ -5,6 +5,7 @@ import SwiftUI
 struct FluentIconCatalogView: View {
     let kind: FluentIconKind
     let isDark: Bool
+    var folderPreview: FileKind?
 
     var body: some View {
         Canvas(rendersAsynchronously: false) { context, size in
@@ -16,6 +17,7 @@ struct FluentIconCatalogView: View {
             ctx.translateBy(x: dx, y: dy)
             let scale = side / 100.0
             ctx.scaleBy(x: scale, y: scale)
+            if side <= 24, drawSmallIcon(kind, in: &ctx) { return }
             draw(kind: kind, in: &ctx)
         }
     }
@@ -70,17 +72,71 @@ struct FluentIconCatalogView: View {
     // MARK: - Iconic Windows 11 Golden-Yellow Folder
 
     private func drawGoldenFolder(in ctx: inout GraphicsContext, populated: Bool) {
-        drawFolderShell(
-            in: &ctx,
-            backTop: Color(fluentHex: 0xE6A21D),
-            backBottom: Color(fluentHex: 0xD89314),
-            frontTop: Color(fluentHex: 0xFFE680),
-            frontMid: Color(fluentHex: 0xF7BE34),
-            frontBottom: Color(fluentHex: 0xECA21A),
-            specularColor: Color(fluentHex: 0xFFF6C4, opacity: 0.72),
-            bottomRimColor: Color(fluentHex: 0xC47E0C, opacity: 0.65),
-            populated: populated
+        // The tab belongs to the rear plate. Both open and closed pockets
+        // share the same silhouette, including the narrow ochre bottom lip.
+        var rear = Path()
+        rear.move(to: CGPoint(x: 3.5, y: 18.5))
+        rear.addQuadCurve(to: CGPoint(x: 8.5, y: 13.5), control: CGPoint(x: 3.5, y: 13.5))
+        rear.addLine(to: CGPoint(x: 30, y: 13.5))
+        rear.addQuadCurve(to: CGPoint(x: 36, y: 15.5), control: CGPoint(x: 34, y: 13.5))
+        rear.addLine(to: CGPoint(x: 45, y: 23.5))
+        rear.addLine(to: CGPoint(x: 91.5, y: 23.5))
+        rear.addQuadCurve(to: CGPoint(x: 96.5, y: 28.5), control: CGPoint(x: 96.5, y: 23.5))
+        rear.addLine(to: CGPoint(x: 96.5, y: 81.5))
+        rear.addQuadCurve(to: CGPoint(x: 91.5, y: 86.5), control: CGPoint(x: 96.5, y: 86.5))
+        rear.addLine(to: CGPoint(x: 8.5, y: 86.5))
+        rear.addQuadCurve(to: CGPoint(x: 3.5, y: 81.5), control: CGPoint(x: 3.5, y: 86.5))
+        rear.closeSubpath()
+        ctx.fill(rear, with: .linearGradient(
+            Gradient(colors: [Color(fluentHex: 0xFFC117), Color(fluentHex: 0xF4AC0D), Color(fluentHex: 0xDC9720)]),
+            startPoint: CGPoint(x: 18, y: 13), endPoint: CGPoint(x: 34, y: 87)
+        ))
+
+        if populated {
+            let lining = Path(roundedRect: CGRect(x: 6.5, y: 26.5, width: 87, height: 42), cornerRadius: 4)
+            ctx.fill(lining, with: .linearGradient(
+                Gradient(colors: [Color(fluentHex: 0xFFE7A9), Color(fluentHex: 0xF6CE7C)]),
+                startPoint: CGPoint(x: 24, y: 27), endPoint: CGPoint(x: 75, y: 57)
+            ))
+            var insert = ctx
+            insert.translateBy(x: 20, y: 23.5)
+            insert.scaleBy(x: 0.61, y: 0.61)
+            drawFileKind(folderPreview ?? .other, in: &insert)
+        } else {
+            let paper = Path(roundedRect: CGRect(x: 7, y: 25.5, width: 47, height: 18), cornerRadius: 4.5)
+            ctx.fill(paper, with: .linearGradient(
+                Gradient(colors: [.white, Color(fluentHex: 0xD7D1C4)]),
+                startPoint: CGPoint(x: 18, y: 26), endPoint: CGPoint(x: 18, y: 34)
+            ))
+        }
+
+        // The raised shoulder exposes just enough of the type icon to identify
+        // the first file while keeping the row of folder tabs aligned.
+        let lip: CGFloat = populated ? 57.5 : 33.5
+        var pocket = Path()
+        pocket.move(to: CGPoint(x: 3.5, y: lip + 5))
+        pocket.addQuadCurve(to: CGPoint(x: 8.5, y: lip), control: CGPoint(x: 3.5, y: lip))
+        pocket.addLine(to: CGPoint(x: 31, y: lip))
+        pocket.addCurve(
+            to: CGPoint(x: 47, y: lip - 7),
+            control1: CGPoint(x: 39, y: lip), control2: CGPoint(x: 39, y: lip - 7)
         )
+        pocket.addLine(to: CGPoint(x: 91.5, y: lip - 7))
+        pocket.addQuadCurve(to: CGPoint(x: 96.5, y: lip - 2), control: CGPoint(x: 96.5, y: lip - 7))
+        pocket.addLine(to: CGPoint(x: 96.5, y: 80))
+        pocket.addQuadCurve(to: CGPoint(x: 91.5, y: 85), control: CGPoint(x: 96.5, y: 85))
+        pocket.addLine(to: CGPoint(x: 8.5, y: 85))
+        pocket.addQuadCurve(to: CGPoint(x: 3.5, y: 80), control: CGPoint(x: 3.5, y: 85))
+        pocket.closeSubpath()
+        ctx.drawLayer { layer in
+            layer.clip(to: rear)
+            layer.addFilter(.shadow(color: .black.opacity(0.17), radius: 3, x: 0, y: -2))
+            layer.fill(pocket, with: .linearGradient(
+                Gradient(colors: [Color(fluentHex: 0xFFE89F), Color(fluentHex: 0xFFCC43)]),
+                startPoint: CGPoint(x: 16, y: lip - 10), endPoint: CGPoint(x: 42, y: 85)
+            ))
+        }
+        ctx.stroke(pocket, with: .color(.white.opacity(0.20)), lineWidth: 0.6)
     }
 
     private func drawFolderShell(
@@ -175,6 +231,90 @@ struct FluentIconCatalogView: View {
 
     // MARK: - Special Windows 11 Icons
 
+    /// In the navigation pane, favor a single glyph at a legible size over
+    /// shrinking the multi-layer artwork used on the folder canvas.
+    private func drawSmallIcon(_ kind: FluentIconKind, in ctx: inout GraphicsContext) -> Bool {
+        func glyph(_ symbol: String, _ tint: Color, _ rect: CGRect) {
+            var image = ctx.resolve(Image(systemName: symbol))
+            image.shading = .color(tint)
+            ctx.draw(image, in: rect)
+        }
+
+        switch kind {
+        case .desktop, .thisPC, .networkDrive:
+            let network = kind == .networkDrive
+            if network {
+                let globe = Path(ellipseIn: CGRect(x: 0, y: 3, width: 70, height: 70))
+                ctx.fill(globe, with: .linearGradient(
+                    Gradient(colors: [Color(fluentHex: 0x60F3FF), Color(fluentHex: 0x0078D4)]),
+                    startPoint: .zero, endPoint: CGPoint(x: 45, y: 56)
+                ))
+                glyph("globe", .white.opacity(0.78), globe.boundingRect)
+            }
+            let x: CGFloat = network ? 36 : 2
+            let y: CGFloat = network ? 34 : 15
+            let bottom: CGFloat = kind == .desktop ? 85 : 76
+            if kind != .desktop {
+                ctx.fill(Path(CGRect(x: (x + 98) / 2 - 6, y: 75, width: 12, height: 14)),
+                         with: .color(Color(fluentHex: 0x9DA4AE)))
+                ctx.fill(Path(CGRect(x: (x + 98) / 2 - 19, y: 88, width: 38, height: 5)),
+                         with: .color(Color(fluentHex: 0xC4CAD2)))
+            }
+            let display = Path(roundedRect: CGRect(x: x, y: y, width: 98 - x, height: bottom - y), cornerRadius: 7)
+            ctx.fill(display, with: .linearGradient(
+                Gradient(colors: [Color(fluentHex: 0x69E6FF), Color(fluentHex: 0x008AE5), Color(fluentHex: 0x006DC1)]),
+                startPoint: CGPoint(x: 15, y: y), endPoint: CGPoint(x: 85, y: bottom)
+            ))
+            ctx.stroke(display, with: .color(Color(fluentHex: 0x6B7681)), lineWidth: 4)
+        case .downloads:
+            glyph("arrow.down.to.line", Color(fluentHex: 0x19C4BA), CGRect(x: 16, y: 2, width: 68, height: 94))
+        case .documents:
+            ctx.fill(Path(roundedRect: CGRect(x: 15, y: 2, width: 70, height: 96), cornerRadius: 8), with: .color(.white))
+            for y in [22, 41, 60] {
+                ctx.fill(Path(CGRect(x: 28, y: y, width: 44, height: 6)), with: .color(Color(fluentHex: 0x739BC3)))
+            }
+            ctx.fill(Path(CGRect(x: 9, y: 81, width: 82, height: 12)), with: .color(Color(fluentHex: 0x0099F7)))
+        case .pictures:
+            let picture = Path(roundedRect: CGRect(x: 5, y: 8, width: 90, height: 84), cornerRadius: 9)
+            ctx.fill(picture, with: .linearGradient(
+                Gradient(colors: [Color(fluentHex: 0x48C0FF), Color(fluentHex: 0x096FC4)]),
+                startPoint: .zero, endPoint: CGPoint(x: 68, y: 96)
+            ))
+            ctx.fill(Path(ellipseIn: CGRect(x: 18, y: 20, width: 16, height: 16)), with: .color(.white))
+            var hills = Path()
+            hills.addLines([CGPoint(x: 9, y: 87), CGPoint(x: 40, y: 50), CGPoint(x: 68, y: 87)])
+            ctx.fill(hills, with: .color(.white))
+        case .music, .videos:
+            let audio = kind == .music
+            let plate = audio
+                ? Path(ellipseIn: CGRect(x: 2, y: 2, width: 96, height: 96))
+                : Path(roundedRect: CGRect(x: 5, y: 6, width: 90, height: 88), cornerRadius: 13)
+            let top: UInt32 = audio ? 0xFFB079 : 0xD88CFA
+            let bottom: UInt32 = audio ? 0xBD3570 : 0x5751CE
+            ctx.fill(plate, with: .linearGradient(
+                Gradient(colors: [Color(fluentHex: top), Color(fluentHex: bottom)]),
+                startPoint: .zero, endPoint: CGPoint(x: 85, y: 95)
+            ))
+            if audio {
+                glyph("music.note", .white, CGRect(x: 29, y: 16, width: 42, height: 65))
+            } else {
+                glyph("play.fill", .white, CGRect(x: 36, y: 28, width: 38, height: 44))
+            }
+        case .hardDrive, .externalDrive:
+            var drive = Path()
+            drive.addLines([CGPoint(x: 7, y: 57), CGPoint(x: 26, y: 30),
+                            CGPoint(x: 74, y: 30), CGPoint(x: 93, y: 57)])
+            ctx.fill(drive, with: .color(Color(fluentHex: 0xA8B2BA)))
+            ctx.fill(Path(roundedRect: CGRect(x: 7, y: 55, width: 86, height: 20), cornerRadius: 6),
+                     with: .color(Color(fluentHex: 0xD6D9DB)))
+            ctx.fill(Path(ellipseIn: CGRect(x: 15, y: 60, width: 10, height: 10)),
+                     with: .color(Color(fluentHex: 0x0B9D46)))
+        default:
+            return false
+        }
+        return true
+    }
+
     private func drawHome(in ctx: inout GraphicsContext) {
         // House body
         var body = Path()
@@ -190,12 +330,12 @@ struct FluentIconCatalogView: View {
         ctx.fill(
             body,
             with: .linearGradient(
-                Gradient(colors: [Color(fluentHex: 0xE6F4FE), Color(fluentHex: 0xB8DDFB)]),
+                Gradient(colors: [Color(fluentHex: 0xFFC381), Color(fluentHex: 0xFFF0CB)]),
                 startPoint: CGPoint(x: 50, y: 22),
                 endPoint: CGPoint(x: 50, y: 87)
             )
         )
-        ctx.stroke(body, with: .color(Color(fluentHex: 0x0078D4, opacity: 0.35)), lineWidth: 1.5)
+        ctx.stroke(body, with: .color(Color(fluentHex: 0xCD7831, opacity: 0.35)), lineWidth: 1.5)
 
         // Door
         let door = Path(roundedRect: CGRect(x: 41, y: 56, width: 18, height: 31), cornerRadius: 3)
@@ -216,11 +356,11 @@ struct FluentIconCatalogView: View {
         ctx.stroke(
             roof,
             with: .linearGradient(
-                Gradient(colors: [Color(fluentHex: 0x50E6FF), Color(fluentHex: 0x0067C0)]),
+                Gradient(colors: [Color(fluentHex: 0xFF981B), Color(fluentHex: 0xF23B0E)]),
                 startPoint: CGPoint(x: 15, y: 20),
                 endPoint: CGPoint(x: 85, y: 50)
             ),
-            style: StrokeStyle(lineWidth: 9.5, lineCap: .round, lineJoin: .round)
+            style: StrokeStyle(lineWidth: 13, lineCap: .round, lineJoin: .round)
         )
     }
 
@@ -714,7 +854,7 @@ struct FluentIconCatalogView: View {
             ctx.fill(slice, with: .color(Color(fluentHex: 0xC43E1C)))
         case .code:
             drawDocumentBase(in: &ctx)
-            drawDocumentBadge(in: &ctx, color: Color(fluentHex: 0x0078D4), label: nil)
+            drawDocumentBadge(in: &ctx, color: Color(fluentHex: 0x0078D4), label: "CODE")
             var codeGlyph = Path()
             // <
             codeGlyph.move(to: CGPoint(x: 38, y: 36))
@@ -779,21 +919,19 @@ struct FluentIconCatalogView: View {
             ctx.fill(tri, with: .color(Color(fluentHex: 0x744DA9)))
         case .text:
             drawDocumentBase(in: &ctx)
-            drawPageLines(in: &ctx, startY: 32, count: 5, color: isDark ? Color.white.opacity(0.32) : Color(fluentHex: 0x8A94A0, opacity: 0.55))
+            drawPageLines(in: &ctx, startY: 32, count: 5, color: Color(fluentHex: 0x8A94A0, opacity: 0.55))
         case .symlink:
             drawDocumentBase(in: &ctx)
             drawPageLines(in: &ctx, startY: 32, count: 3, color: Color(fluentHex: 0x8A94A0, opacity: 0.45))
             drawSymlinkBadge(in: &ctx, rect: CGRect(x: 20, y: 52, width: 32, height: 32))
         case .other:
             drawDocumentBase(in: &ctx)
-            drawPageLines(in: &ctx, startY: 35, count: 4, color: isDark ? Color.white.opacity(0.22) : Color(fluentHex: 0x9AA5B1, opacity: 0.45))
+            drawPageLines(in: &ctx, startY: 35, count: 4, color: Color(fluentHex: 0x9AA5B1, opacity: 0.45))
         }
     }
 
     private func drawDocumentBase(in ctx: inout GraphicsContext) {
-        let fillColor = isDark ? Color(fluentHex: 0x2B2F36) : Color.white
-        let strokeColor = isDark ? Color(fluentHex: 0x454C56) : Color(fluentHex: 0xCFD6DF)
-        let foldColor = isDark ? Color(fluentHex: 0x3D444E) : Color(fluentHex: 0xE5EAF0)
+        let strokeColor = Color(fluentHex: 0xB5BAC0)
 
         var page = Path()
         page.move(to: CGPoint(x: 23, y: 10))
@@ -809,9 +947,12 @@ struct FluentIconCatalogView: View {
 
         ctx.drawLayer { layer in
             layer.addFilter(.shadow(color: Color.black.opacity(0.12), radius: 2, x: 0, y: 1.5))
-            layer.fill(page, with: .color(fillColor))
+            layer.fill(page, with: .linearGradient(
+                Gradient(colors: [.white, Color(fluentHex: 0xEDEDED)]),
+                startPoint: CGPoint(x: 30, y: 12), endPoint: CGPoint(x: 67, y: 90)
+            ))
         }
-        ctx.stroke(page, with: .color(strokeColor), lineWidth: 1.6)
+        ctx.stroke(page, with: .color(strokeColor), lineWidth: 0.8)
 
         // Folded corner dog-ear
         var fold = Path()
@@ -820,20 +961,25 @@ struct FluentIconCatalogView: View {
         fold.addQuadCurve(to: CGPoint(x: 66, y: 30), control: CGPoint(x: 61, y: 30))
         fold.addLine(to: CGPoint(x: 81, y: 30))
         fold.closeSubpath()
-        ctx.fill(fold, with: .color(foldColor))
-        ctx.stroke(fold, with: .color(strokeColor), lineWidth: 1.2)
+        ctx.drawLayer { layer in
+            layer.clip(to: page)
+            layer.addFilter(.shadow(color: .black.opacity(0.30), radius: 3, x: -1, y: 2))
+            layer.fill(fold, with: .linearGradient(
+                Gradient(colors: [.white, Color(fluentHex: 0xD0D0D0)]),
+                startPoint: CGPoint(x: 63, y: 28), endPoint: CGPoint(x: 72, y: 18)
+            ))
+        }
     }
 
-    private func drawDocumentBadge(in ctx: inout GraphicsContext, color: Color, label: String?) {
+    private func drawDocumentBadge(in ctx: inout GraphicsContext, color: Color, label: String) {
+        guard !label.isEmpty else { return }
         let banner = Path(roundedRect: CGRect(x: 22, y: 63, width: 54, height: 19), cornerRadius: 4)
         ctx.fill(banner, with: .color(color))
-        if let label {
-            let fontSize: CGFloat = label.count >= 4 ? 10.5 : 12.0
-            let text = Text(label)
-                .font(.system(size: fontSize, weight: .bold, design: .rounded))
-                .foregroundStyle(Color.white)
-            ctx.draw(text, at: CGPoint(x: 49, y: 72.5))
-        }
+        let fontSize: CGFloat = label.count >= 4 ? 10.5 : 12.0
+        let text = Text(label)
+            .font(.system(size: fontSize, weight: .bold, design: .rounded))
+            .foregroundStyle(Color.white)
+        ctx.draw(text, at: CGPoint(x: 49, y: 72.5))
     }
 
     private func drawPageLines(in ctx: inout GraphicsContext, startY: CGFloat, count: Int, color: Color) {
@@ -846,44 +992,28 @@ struct FluentIconCatalogView: View {
     }
 
     private func drawZipArchiveIcon(in ctx: inout GraphicsContext) {
-        // Golden-kraft archive folder body
-        drawFolderShell(
-            in: &ctx,
-            backTop: Color(fluentHex: 0xC88016),
-            backBottom: Color(fluentHex: 0xA8680B),
-            frontTop: Color(fluentHex: 0xF5BE58),
-            frontMid: Color(fluentHex: 0xE29B2B),
-            frontBottom: Color(fluentHex: 0xC67E16),
-            specularColor: Color.white.opacity(0.5),
-            bottomRimColor: Color(fluentHex: 0x8F5607, opacity: 0.7),
-            populated: false
-        )
-
-        // Vertical zipper track
-        let track = Path(CGRect(x: 45, y: 31, width: 10, height: 55))
-        ctx.fill(track, with: .color(Color(fluentHex: 0x7A4B08, opacity: 0.45)))
-
-        // Alternating crisp zipper teeth
-        for i in 0..<6 {
-            let y = 34.0 + Double(i) * 8.0
-            let leftTooth = Path(roundedRect: CGRect(x: 44.5, y: y, width: 5.5, height: 3.5), cornerRadius: 1)
-            let rightTooth = Path(roundedRect: CGRect(x: 50.0, y: y + 4.0, width: 5.5, height: 3.5), cornerRadius: 1)
-            ctx.fill(leftTooth, with: .color(Color(fluentHex: 0xF5F7FA)))
-            ctx.fill(rightTooth, with: .color(Color(fluentHex: 0xDCE2E8)))
+        drawGoldenFolder(in: &ctx, populated: false)
+        // Horizontal zipper on the same golden folder as the file grid.
+        ctx.fill(Path(CGRect(x: 3.5, y: 55, width: 93, height: 8)), with: .color(Color(fluentHex: 0x986C34)))
+        for index in 0..<28 {
+            let x = 14 + CGFloat(index) * 2.95
+            let y: CGFloat = index.isMultiple(of: 2) ? 55 : 58
+            let tooth = Path(roundedRect: CGRect(x: x, y: y, width: 2.6, height: 5), cornerRadius: 0.6)
+            ctx.fill(tooth, with: .linearGradient(
+                Gradient(colors: [.white, Color(fluentHex: 0x909090)]),
+                startPoint: CGPoint(x: x, y: y), endPoint: CGPoint(x: x + 2.6, y: y + 3)
+            ))
         }
-
-        // Metallic zipper slider pull
-        let slider = Path(roundedRect: CGRect(x: 42, y: 35, width: 16, height: 18), cornerRadius: 3.5)
-        ctx.fill(
-            slider,
-            with: .linearGradient(
-                Gradient(colors: [Color(fluentHex: 0xFFFFFF), Color(fluentHex: 0xB8C2CC)]),
-                startPoint: CGPoint(x: 50, y: 35),
-                endPoint: CGPoint(x: 50, y: 53)
-            )
+        let head = Path(roundedRect: CGRect(x: 2, y: 53.5, width: 19, height: 12), cornerRadius: 3)
+        let metal = GraphicsContext.Shading.linearGradient(
+            Gradient(colors: [Color(fluentHex: 0xA0A0A0), .white, Color(fluentHex: 0xB2B2B2)]),
+            startPoint: CGPoint(x: 3, y: 54), endPoint: CGPoint(x: 17, y: 64)
         )
-        ctx.stroke(slider, with: .color(Color(fluentHex: 0x6D7782)), lineWidth: 1.2)
-        ctx.fill(Path(roundedRect: CGRect(x: 46.5, y: 44, width: 7, height: 5), cornerRadius: 1.5), with: .color(Color(fluentHex: 0x6D7782)))
+        ctx.fill(head, with: metal)
+        var slider = Path(roundedRect: CGRect(x: 9, y: 58, width: 10, height: 25), cornerRadius: 2)
+        slider.addRoundedRect(in: CGRect(x: 11, y: 75, width: 6, height: 5), cornerSize: CGSize(width: 1, height: 1))
+        ctx.fill(slider, with: metal, style: FillStyle(eoFill: true))
+        ctx.stroke(slider, with: .color(Color.black.opacity(0.22)), lineWidth: 0.8)
     }
 
     private func drawDiskImageIcon(in ctx: inout GraphicsContext) {

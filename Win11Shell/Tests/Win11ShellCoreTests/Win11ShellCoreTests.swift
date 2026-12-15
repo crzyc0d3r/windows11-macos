@@ -479,6 +479,81 @@ struct Win11ShellCoreTests {
         #expect(normalizedNotched == maxNotchedAX)
     }
 
+    @Test("Only windows aligned with the display's top and both sides use the notch")
+    func notchDockingRequiresAlignment() throws {
+        let primaryH: CGFloat = 1169
+        let screen = CGRect(x: -1512, y: 300, width: 1512, height: 982)
+        let visible = CGRect(x: -1512, y: 300, width: 1512, height: 944)
+        let maximized = CGRect(x: screen.minX, y: primaryH - visible.maxY, width: screen.width, height: 896)
+
+        func layout(_ window: CGRect) -> DockedBarLayout? {
+            WindowChromeGeometry.dockedBarLayout(
+                forAXWindowFrame: window, primaryScreenHeight: primaryH,
+                screenFrameCocoa: screen, visibleFrameCocoa: visible,
+                safeAreaTopInset: 38, auxiliaryTopLeftWidth: 646, auxiliaryTopRightWidth: 646,
+                barHeight: 28, taskbarHeight: 48
+            )
+        }
+
+        #expect(layout(maximized)?.isNotchDocked == true)
+        // A display change can report the whole screen as visible and stale auxiliary widths.
+        let refreshed = WindowChromeGeometry.maximizedAXFrame(
+            forScreenFrameCocoa: screen, visibleFrameCocoa: screen,
+            primaryScreenHeight: primaryH, barHeight: 28, taskbarHeight: 48, safeAreaTopInset: 38
+        )
+        #expect(refreshed == maximized)
+        let bezel = try #require(WindowChromeGeometry.dockedBarLayout(
+            forAXWindowFrame: refreshed, primaryScreenHeight: primaryH,
+            screenFrameCocoa: screen, visibleFrameCocoa: screen,
+            safeAreaTopInset: 38, auxiliaryTopLeftWidth: 790, auxiliaryTopRightWidth: 790,
+            barHeight: 28, taskbarHeight: 48
+        ))
+        #expect(bezel.isNotchDocked)
+        #expect(bezel.leftNotchWidth + bezel.notchWidth + bezel.rightNotchWidth == screen.width)
+
+        for window in [
+            maximized.offsetBy(dx: -140, dy: 0),
+            maximized.offsetBy(dx: 140, dy: 0),
+            maximized.insetBy(dx: -200, dy: 0),
+            maximized.offsetBy(dx: 0, dy: 9)
+        ] {
+            let bar = try #require(layout(window))
+            #expect(!bar.isNotchDocked)
+            #expect(bar.frameCocoa.minX == max(window.minX, screen.minX))
+            #expect(bar.frameCocoa.maxX == min(window.maxX, screen.maxX))
+            #expect(WindowChromeGeometry.shouldAutoNormalizeFocusedWindow(
+                axFrame: window, screenFrameCocoa: screen, visibleFrameCocoa: visible,
+                primaryScreenHeight: primaryH, barHeight: 28, taskbarHeight: 48, safeAreaTopInset: 38
+            ))
+            let normalized = try #require(WindowChromeGeometry.normalizedAXFrame(
+                forAXWindowFrame: window, screenFrameCocoa: screen, visibleFrameCocoa: visible,
+                primaryScreenHeight: primaryH, barHeight: 28, taskbarHeight: 48, safeAreaTopInset: 38
+            ))
+            #expect(normalized.minY == maximized.minY + 28)
+            #expect(layout(normalized)?.frameCocoa.minY == primaryH - normalized.minY)
+        }
+    }
+
+    @Test("Screen-sized windows keep their controls when displaced from the display")
+    func offsetScreenSizedWindows() {
+        let screen = CGRect(x: 1512, y: -100, width: 1920, height: 1080)
+        let primaryH: CGFloat = 982
+        #expect(WindowChromeGeometry.isFullscreenWindow(screen, on: screen))
+        for window in [screen.offsetBy(dx: 160, dy: 0), screen.offsetBy(dx: 0, dy: -50)] {
+            #expect(!WindowChromeGeometry.isFullscreenWindow(window, on: screen))
+            let axWindow = WindowChromeGeometry.cocoaRectToAX(window, primaryScreenHeight: primaryH)
+            let bar = WindowChromeGeometry.dockedBarFrame(
+                forAXWindowFrame: axWindow, primaryScreenHeight: primaryH,
+                screenFrameCocoa: screen, visibleFrameCocoa: screen, barHeight: 28, taskbarHeight: 48
+            )
+            #expect(bar?.width == window.intersection(screen).width)
+            #expect(WindowChromeGeometry.normalizedAXFrame(
+                forAXWindowFrame: axWindow, screenFrameCocoa: screen, visibleFrameCocoa: screen,
+                primaryScreenHeight: primaryH, barHeight: 28, taskbarHeight: 48
+            ) != nil)
+        }
+    }
+
     @Test("Rendered floating bar panel expands downward for corner skirts when flush above window")
     func renderedBarPanelSkirtGeometry() {
         let primaryH: CGFloat = 1169
@@ -592,18 +667,22 @@ struct Win11ShellCoreTests {
         )
         #expect(rightClippedBar == CGRect(x: 1200, y: 1049, width: 600, height: 28))
 
-        // Mostly off-screen window with < 220pt visible hides bar
-        let mostlyOffscreenAX = CGRect(x: -1650, y: 120, width: 1800, height: 800)
-        #expect(
-            WindowChromeGeometry.dockedBarFrame(
-                forAXWindowFrame: mostlyOffscreenAX,
+        // Neither side may extend a thin visible sliver into an unrelated window's space.
+        for window in [
+            CGRect(x: -1650, y: 120, width: 1800, height: 800),
+            CGRect(x: 1650, y: 120, width: 1800, height: 800),
+            CGRect(x: 2000, y: 120, width: 1800, height: 800),
+            CGRect(x: 100, y: 1200, width: 800, height: 600)
+        ] {
+            #expect(WindowChromeGeometry.dockedBarFrame(
+                forAXWindowFrame: window,
                 primaryScreenHeight: primaryH,
                 screenFrameCocoa: screen,
                 visibleFrameCocoa: visible,
                 barHeight: 28,
                 taskbarHeight: 48
-            ) == nil
-        )
+            ) == nil)
+        }
     }
 
     @Test("occludedLocalRects maps occluding windows into top-left local bar coordinates")
@@ -872,6 +951,11 @@ struct Win11ShellCoreTests {
         let popupSize = CGSize(width: 500, height: 650)
         #expect(WindowChromeGeometry.isValidTrafficLightRelativeRect(
             CGRect(x: 6, y: 7, width: 64, height: 22),
+            forWindowSize: popupSize
+        ))
+        // A dialog can expose just the close button.
+        #expect(WindowChromeGeometry.isValidTrafficLightRelativeRect(
+            CGRect(x: 6, y: 7, width: 16, height: 18),
             forWindowSize: popupSize
         ))
 

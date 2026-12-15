@@ -2,6 +2,7 @@ import AppKit
 import Observation
 import SwiftUI
 import Win11ShellCore
+import Win11ShellUI
 
 @MainActor
 @Observable
@@ -15,7 +16,6 @@ public final class StartMenuState {
     }
     public var showAllApps: Bool = false
     public var showPowerMenu: Bool = false
-    public var focusSearchToken: Int = 0
     public var selectedResultIndex: Int = 0
 }
 
@@ -26,6 +26,7 @@ public final class StartMenuController {
     private let model: RunningAppsModel
     private let system: SystemControlsBridge
     private let state = StartMenuState()
+    private let searchFocus = StartSearchFocus()
     private var panel: FocusableFloatingPanel?
     private let dismissCoordinator = FlyoutDismissCoordinator()
     private var keyMonitor: Any?
@@ -44,15 +45,15 @@ public final class StartMenuController {
         removeKeyMonitor()
     }
 
-    public func toggle(focusSearch: Bool = false, on screen: NSScreen? = nil) {
+    public func toggle(on screen: NSScreen? = nil) {
         if let panel, panel.isVisible {
             dismiss()
         } else {
-            show(focusSearch: focusSearch, on: screen)
+            show(on: screen)
         }
     }
 
-    public func show(focusSearch: Bool = false, on screen: NSScreen? = nil) {
+    public func show(on screen: NSScreen? = nil) {
         model.refreshInstalledApps()
         model.refreshRecentFiles()
         state.searchQuery = ""
@@ -77,6 +78,7 @@ public final class StartMenuController {
                 model: model,
                 system: system,
                 state: state,
+                searchFocus: searchFocus,
                 onDismiss: { [weak self] in
                     self?.dismiss()
                 }
@@ -97,14 +99,14 @@ public final class StartMenuController {
             }
             let y = frame.minY + CGFloat(model.config.taskbarHeight) + 12
             panel.setFrameOrigin(NSPoint(x: max(frame.minX + 8, min(x, frame.maxX - panel.frame.width - 8)), y: y))
+            panel.contentView?.layoutSubtreeIfNeeded()
+            searchFocus.prepare(in: panel)
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
-            if focusSearch {
-                focusSearchField()
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, let panel = self.panel, panel.isVisible else { return }
-                    self.focusSearchField()
-                }
+            searchFocus.focus(in: panel)
+            DispatchQueue.main.async { [weak self, weak panel] in
+                guard let self, let panel, panel.isVisible, panel.isKeyWindow, !self.state.showPowerMenu else { return }
+                self.searchFocus.focus(in: panel)
             }
         }
 
@@ -130,33 +132,11 @@ public final class StartMenuController {
         panel?.orderOut(nil)
     }
 
-    private func focusSearchField() {
-        guard let panel else { return }
-        NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
-        state.focusSearchToken += 1
-        if let textField = Self.findEditableTextField(in: panel.contentView) {
-            panel.makeFirstResponder(textField)
-        }
-    }
-
-    private static func findEditableTextField(in view: NSView?) -> NSTextField? {
-        guard let view else { return nil }
-        if let textField = view as? NSTextField, textField.isEditable, textField.acceptsFirstResponder {
-            return textField
-        }
-        for subview in view.subviews {
-            if let found = findEditableTextField(in: subview) {
-                return found
-            }
-        }
-        return nil
-    }
-
     private func installKeyMonitor() {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, let panel = self.panel, panel.isVisible else { return event }
+            guard let self, let panel = self.panel, panel.isVisible, event.window === panel,
+                  !self.state.showPowerMenu else { return event }
             return self.handleKeyDown(event)
         }
     }
@@ -169,10 +149,17 @@ public final class StartMenuController {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> NSEvent? {
+        if searchFocus.composing { return event }
         // Esc (53) always dismisses Start Menu.
         if event.keyCode == 53 {
             dismiss()
             return nil
+        }
+        // Let the native editor receive the original event, including dead keys
+        // and input methods, even after a click in the pinned-apps section.
+        if let panel, StartSearchFocus.isTyping(event) {
+            searchFocus.focus(in: panel)
+            return event
         }
 
         let trimmed = state.searchQuery.trimmingCharacters(in: .whitespaces)
@@ -220,8 +207,8 @@ private struct StartMenuView: View {
     let model: RunningAppsModel
     let system: SystemControlsBridge
     @Bindable var state: StartMenuState
+    let searchFocus: StartSearchFocus
     let onDismiss: () -> Void
-    @FocusState private var searchFocused: Bool
 
     private var filteredApps: [InstalledAppEntry] {
         AppCatalog.filterApps(model.installedApps, query: state.searchQuery, hideFinder: true)
@@ -250,23 +237,13 @@ private struct StartMenuView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.secondary)
-                TextField("Search for apps, settings, and files", text: $state.searchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13.5))
-                    .focused($searchFocused)
-                    .onSubmit {
-                        let visible = Array(filteredApps.prefix(15))
-                        if visible.indices.contains(state.selectedResultIndex) {
-                            model.launchApp(entry: visible[state.selectedResultIndex])
-                            onDismiss()
-                        } else if let first = visible.first {
-                            model.launchApp(entry: first)
-                            onDismiss()
-                        }
-                    }
+                StartSearchField(text: $state.searchQuery, focus: searchFocus)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 18)
                 if !state.searchQuery.isEmpty {
                     Button {
                         state.searchQuery = ""
+                        searchFocus.refocus()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
@@ -352,12 +329,6 @@ private struct StartMenuView: View {
                         .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
                 )
         )
-        .onAppear {
-            searchFocused = true
-        }
-        .onChange(of: state.focusSearchToken) { _, _ in
-            searchFocused = true
-        }
         .onExitCommand {
             onDismiss()
         }

@@ -120,10 +120,21 @@ public struct ContentAreaView: View {
             }
             .gesture(marqueeDragGesture)
             .overlay {
-                RightClickHandlerOverlay {
-                    isCanvasFocused = true
-                    store.showContextMenu(for: .background(store.activeTab.location))
-                }
+                // Use the same scrolled SwiftUI geometry as marquee selection. A row's
+                // AppKit hosting view can extend well beyond its drawn rectangle.
+                RightClickHandlerOverlay(atPoint: { point in
+                    let overHeader = store.activeTab.viewMode == .details && point.y < 32
+                    if !overHeader, let url = itemFrames.first(where: { $0.value.contains(point) })?.key,
+                       let item = store.currentItems.first(where: { $0.url == url }) {
+                        ItemInteractionHandler.handleRightClick(item: item, store: store) {
+                            isCanvasFocused = true
+                        }
+                    } else {
+                        isCanvasFocused = true
+                        store.deselectAll()
+                        store.showContextMenu(for: .background(store.activeTab.location))
+                    }
+                })
             }
             .onDrop(of: [.fileURL], isTargeted: $isCanvasDropTargeted) { providers in
                 guard let destination = store.activeTab.location.urlIfFolder else { return false }

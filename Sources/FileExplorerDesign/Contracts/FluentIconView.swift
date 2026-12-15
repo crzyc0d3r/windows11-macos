@@ -101,6 +101,7 @@ public struct FileThumbnailView: View {
 
     @Environment(\.fluentTheme) private var theme
     @State private var asyncThumbnail: CGImage?
+    @State private var folderPreview: FileKind?
 
     public init(item: FileItem, size: CGFloat = 48, isCut: Bool = false) {
         self.item = item
@@ -110,6 +111,8 @@ public struct FileThumbnailView: View {
 
     public var body: some View {
         let resolvedImage = asyncThumbnail ?? ThumbnailProvider.shared.synchronousThumbnail(for: item, size: size)
+        let kind = FluentIconKind.forItem(item)
+        let showsFolderPreview = size >= 96 && (kind == .folder || kind == .folderPopulated)
 
         ZStack(alignment: .bottomLeading) {
             if let resolvedImage {
@@ -122,9 +125,16 @@ public struct FileThumbnailView: View {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                             .strokeBorder(theme.palette.borderSubtle, lineWidth: 1)
                     )
+            } else if showsFolderPreview {
+                FluentIconCatalogView(
+                    kind: folderPreview == nil ? kind : .folderPopulated,
+                    isDark: theme.isDark,
+                    folderPreview: folderPreview
+                )
+                .frame(width: size, height: size)
             } else {
                 FluentIconView(
-                    kind: .forItem(item),
+                    kind: kind,
                     size: size,
                     isCut: false,
                     isSymlink: false
@@ -140,6 +150,11 @@ public struct FileThumbnailView: View {
         .opacity(isCut ? 0.5 : 1.0)
         .accessibilityHidden(true)
         .task(id: "\(item.thumbnailKey):\(Int(ceil(size)))") {
+            if showsFolderPreview {
+                let preview = await ThumbnailProvider.shared.folderPreviewKind(for: item)
+                if !Task.isCancelled { folderPreview = preview }
+                return
+            }
             guard resolvedImage == nil else { return }
             let loaded = await ThumbnailProvider.shared.thumbnail(for: item, size: size)
             if !Task.isCancelled, let loaded {

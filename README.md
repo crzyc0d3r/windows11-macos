@@ -1,6 +1,6 @@
 # Windows 11 for macOS
 
-A **100% custom, zero-third-party Windows 11 desktop shell replacement for macOS**, built in **Swift 6** (**SwiftUI** + **AppKit**) with native macOS APIs (`hidutil`, `CGEventTap`, and `AXUIElement`). It pairs a complete Windows 11 desktop shell (`Win11Shell.app`) with a native Windows 11 (24H2) File Explorer (`FileExplorer.app`)—with **zero Homebrew packages, zero kernel/DriverKit extensions, and zero third-party apps**.
+A Windows 11-style desktop shell and file manager for macOS, built in **Swift 6** with **SwiftUI** and **AppKit**. The two apps share window layout code in this repository and use native macOS APIs (`hidutil`, `CGEventTap`, and `AXUIElement`). No third-party packages or kernel extensions are required.
 
 Designed to run with **System Integrity Protection (SIP) enabled** and switch cleanly between native macOS and the full Windows 11 environment using `./up` and `./down`.
 
@@ -35,12 +35,14 @@ On first run, `./up` saves a one-time backup snapshot to `~/Library/Application 
 - Built-in MacBook keyboard `hidutil` `Option ↔ Command` swap (`{"Built-In":true}`), reset cleanly by `./down` (`{"UserKeyMapping":[]}`)
 - The `Win11Shell` LaunchAgent (`~/Library/LaunchAgents/com.hackedple.win11shell.plist`) and shell log (`~/Library/Logs/Win11Shell.log`), both removed along with `~/Library/Application Support/HackedpleWin11/` by `./down`
 
-### One-Time macOS Permissions Checklist
+### macOS Permissions Checklist
 
 After running `./up` the first time, `./up` prints `--check-permissions` status. Grant these permissions to **Win11 Shell** in **System Settings → Privacy & Security** so global shortcuts, window management, and live thumbnails work everywhere:
 1. **Accessibility**: Enable `Win11 Shell` (required for per-window menu bars, window snapping, and right-side caption controls)
 2. **Input Monitoring**: Enable `Win11 Shell` (required for native `CGEventTap` Windows 11 shortcuts, solo `Win` key Start Menu tap, and the custom `Alt+Tab` switcher)
-3. **Screen Recording**: Enable `Win11 Shell` (optional; enables live taskbar hover and `Alt+Tab` window thumbnails)
+3. **Screen & System Audio Recording** enables color matching for window buttons, the temporary desktop cover, and live taskbar and `Alt+Tab` previews.
+
+The local build script signs each release ad hoc. After a rebuild, macOS may ask for the same permissions again.
 
 ---
 
@@ -51,36 +53,40 @@ A full-width **48pt Acrylic/Mica taskbar** rendered per display (replaces Apple'
 - **Center or Left Alignment**: Start button, Search (`Win+S`), Task View (`Win+Tab`), and pinned/running app icons (`FileExplorer` pinned first; Finder hidden).
 - **Taskbar Interactions**: Active accent pill, left-click active app to minimize/hide, middle-click to open a new window, **live hover window previews** with per-window close (`✕`), and right-click Jump Lists (New Window, open windows, Pin/Unpin, Quit).
 - **Widgets & System Stats Chip**: Live CPU load and memory usage badge opening a System & Widgets flyout.
-- **`^` System Tray Overflow**: Mirrors third-party top-right macOS menu bar extras (`AXExtrasMenuBar`) into a bottom tray popover alongside Activity Monitor (Task Manager) and System Settings shortcuts.
+- **System tray** shows named macOS and app controls with a usable Accessibility action. Click an icon to invoke the native action. The `^` list includes controls without a distinct icon and controls that do not fit. Wi-Fi, sound and battery share the Quick Settings button.
 - **Quick Settings Flyout (`Win+A`)**: Interactive Wi-Fi toggle/SSID, Bluetooth status, Dark/Light mode, Hide Top Menu Bar, Auto-Hide Taskbar, Per-Window Menu Bar toggle, Display Brightness slider, Volume slider + mute, Battery status, and live Accessibility / Input Monitoring permission status.
+- **Brightness** follows the taskbar that opened Quick Settings. Displays with writable backlights use hardware brightness. Other monitors use a click-through software dimmer from 25% to 100%. Set it to 100%, disconnect the display or quit the shell to remove it.
 - **Clock & Calendar Flyout (`Win+N`)**: Live clock, date, and interactive month calendar grid.
 - **Show Desktop Sliver (`Win+D`)** & **Taskbar Settings** right-click menu.
 
 ### 2. Windows 11 Start Menu (`Win` / Start Button)
-- Live prefix-ranked app search (`Enter` launches top match)
+- Type immediately after opening Start with the taskbar button, `Win` or `Win+S`. Search ranks prefix matches first. Press `Enter` to launch the selected result.
 - 6-column **Pinned** apps grid with Pin/Unpin context actions and **All Apps** alphabetical list
 - **Recommended** recent files from `~/Desktop`, `~/Downloads`, and `~/Documents`
 - User profile badge and **Power** menu (`Lock`, `Sleep`, `Restart`, `Shut down`, `Sign out`)
 
 ### 3. Per-Window Self-Contained Menu Bar, Window Snapping & Right-Side Controls (`— □ ✕`)
-Because SIP prevents injecting views into other apps' native macOS titlebars, `Win11Shell` docks a **28pt bar flush above the focused window** and manages window frames natively via `AXUIElement` (reserving `28pt` at the top and `48pt` at the bottom):
-- **Live Mirrored App Menus**: Caches and reads the active app's `AXMenuBar` (`File`, `Edit`, `View`, etc., collapsing overflow into `•••`) so every window has its own self-contained Windows-style menu bar while macOS's top menu bar stays hidden.
+`Win11Shell` docks a **34-point bar** above supported third-party windows and manages their frames via `AXUIElement`. File Explorer draws its own controls in the tab row. Snapping and maximizing Explorer reserve space for the bottom taskbar and leave the top of the usable screen available for tabs.
+- **App menus** follow the focused window's enabled macOS menus. Extra menus collapse into `•••`. Confirmation dialogs and sheets omit the app menus and maximize controls.
+- **Native button covers** match the visible toolbar around each button row. The shell samples the screen above and below the buttons to follow translucent tints, then blends the outer two points into the toolbar.
 - **Custom Window Snapper (`WindowSnapManager`)**: Supports `Win+Arrow` snapping, drag-to-edge/corner snapping with a translucent Windows 11 snap preview overlay, per-window restore frames, and automatic startup normalization of visible windows into the Windows 11 work area.
-- **Window Dragging & Double-Click Maximize**: Drag the strip to move any window; double-click to maximize/restore.
-- **Right-Side Caption Buttons (`— □ ✕`)**:
+- **Moving and resizing** use a thin outline. Drag the strip to move a window or an outside edge or corner to resize it. Both upper handles follow the outer edges of the title bar down to the native window. The app keeps its contents visible until release, when the shell applies the new size once and anchors the opposite corner. Double-click the strip to maximize or restore a supported window.
+- **Right-side caption buttons** follow the actions available on each window.
   - `—` Minimize window
   - `□` / `❐` Maximize/Restore + **Windows 11 Snap Layouts** hover picker (`50/50`, `66/34`, quadrants)
   - `✕` Close window / **quit app on last window** (keeping background tray apps like Outlook, Teams, WhatsApp, OneDrive, and Tailscale alive)
 
 ### 4. macOS Dock, Top Menu Bar & Finder Suppression
 - Hides Apple's native Dock (`autohide=true`, `autohide-delay=1000`, `autohide-time-modifier=0`, `no-bouncing=true`).
-- Auto-hides the macOS top Menu Bar (`_HIHideMenuBar=true`) and consolidates system controls and tray icons into the bottom Taskbar.
+- With menu bar auto-hide and replacement bars enabled, the desktop extends to the top edge on displays without a notch. The pointer stays two points below exposed edges, or ten points during a title drag, and can still cross into a display above. A background check maintains this inset while an app is busy. On macOS 26 and later, an unobstructed sample of the desktop can mask the menu during an edge reveal. The shell skips the cover when a window occupies the top edge. Native fullscreen apps keep the entire screen.
 - Sets `FileExplorer.app` (`com.hackedple.fileexplorer`) as the default folder handler (`NSFileViewer`), disables Finder desktop (`CreateDesktop=false`), enables `QuitMenuItem`, and intercepts Finder activations at runtime to redirect straight to `FileExplorer.app`.
 
-### 5. Windows 11 (24H2) File Explorer (`FileExplorer.app`)
-- **Fluent Chrome & Mica Surfaces**: Browser-style tab strip with drag-and-drop reordering and window tear-off, 44px address bar with interactive breadcrumbs, editable path bar, and instant scoped search.
-- **8 Layout Modes & Grouping**: Extra large / Large / Medium / Small icons, List, Details (resizable sortable columns), Tiles, and Content views, with collapsible Group By sections and optional item checkboxes.
-- **Destinations & Inspector**: Home, This Mac (drives with capacity bars), Gallery, Network, Trash, Details pane, Preview pane (Images, PDFs, Text/Code/JSON/Markdown, Quick Look), Properties (`General`, `Security` `chmod`, `Details`), and Conflict Resolution dialogs.
+### 5. Windows 11 File Explorer (`FileExplorer.app`)
+- **Window controls** share the 40-point tab row. Drag the free space to move the window, double-click to maximize or restore, or hover over maximize to select a Snap Layout. Tabs support drag-and-drop reordering and moving to a new window.
+- **Dragging** moves Explorer with the pointer. A snap preview appears behind the window only at a screen edge. Releasing at the upper edge maximizes Explorer without starting a native desktop drag. Launching Explorer with `--restore-session` reopens the saved tabs once and keeps the normal startup preference.
+- **Navigation** uses a 48-point address row with breadcrumbs, an editable path and scoped search. The sidebar shows pinned folders and mounted drives. Use Up at a drive root to return to **This PC**.
+- **View** offers four icon sizes, List, Details, Tiles and Content, with optional grouping and checkboxes. Large folder icons can show the first visible local file's type. Use the Details button for file information or **View → Show → Preview pane** for previews.
+- **Destinations** include Home, This PC, Gallery, Network and Trash. Drive names come from macOS.
 - **Real Filesystem Engine**: Live `DispatchSource` watching, async copy/move, `/usr/bin/ditto` ZIP compress & extract, Undo/Redo stack, and bidirectional `NSPasteboard` cut/copy/paste.
 
 ---
@@ -180,7 +186,11 @@ cd Win11Shell && swift test && cd ..
 ./scripts/build-win11shell.sh
 ./build/Win11Shell.app/Contents/MacOS/Win11ShellApp --smoke-test
 
-# Test FileExplorerCore & build FileExplorer.app
+# Test Explorer file operations and window controls, then build FileExplorer.app
 swift test
 ./scripts/build-app.sh
+./build/FileExplorer.app/Contents/MacOS/FileExplorerApp --smoke-test
+
+# Render 11 offscreen scenarios with temporary fixtures, including 11_drive_dark.png
+./build/FileExplorer.app/Contents/MacOS/FileExplorerApp --snapshot-dir build/snapshots
 ```

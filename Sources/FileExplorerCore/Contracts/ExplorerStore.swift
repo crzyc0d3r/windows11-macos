@@ -37,6 +37,7 @@ public final class ExplorerStore {
     public var settings: ExplorerSettings
 
     public var contextMenuTarget: ContextMenuTarget?
+    public private(set) var contextMenuPoint: CGPoint?
     public var propertiesTargetURL: URL?
     public var inlineRenamingURL: URL?
     public var isEditingPath: Bool = false
@@ -97,7 +98,8 @@ public final class ExplorerStore {
 
     public init(
         settings: ExplorerSettings = .default,
-        snapshotMode: Bool = false
+        snapshotMode: Bool = false,
+        restoreSessionOnce: Bool = false
     ) {
         let persistence = PersistenceService()
         self.persistenceService = persistence
@@ -122,7 +124,7 @@ public final class ExplorerStore {
         }
         self.settings = resolvedSettings
 
-        if resolvedSettings.launchTarget == .lastSession,
+        if restoreSessionOnce || resolvedSettings.launchTarget == .lastSession,
            let savedSession = persistence.loadSession(),
            !savedSession.tabs.isEmpty {
             self.tabs = savedSession.tabs
@@ -380,20 +382,27 @@ public final class ExplorerStore {
         persistSessionIfNeeded()
     }
 
-    public func goUp() {
+    public func volume(atRoot url: URL) -> VolumeInfo? {
+        let path = url.standardizedFileURL.path
+        return volumes.first { $0.url.standardizedFileURL.path == path }
+    }
+
+    public var upDestination: ExplorerLocation? {
         switch activeTab.location {
         case .folder(let url):
-            let parent = url.deletingLastPathComponent()
-            if parent != url {
-                navigate(to: .folder(parent))
-            }
+            if url.standardizedFileURL.path == "/" || volume(atRoot: url) != nil { return .thisPC }
+            return .folder(url.deletingLastPathComponent())
         case .search(_, let scope, _):
-            navigate(to: .folder(scope))
+            return .folder(scope)
         case .gallery, .thisPC, .recycleBin, .network:
-            navigate(to: .home)
+            return .home
         case .home:
-            break
+            return nil
         }
+    }
+
+    public func goUp() {
+        if let upDestination { navigate(to: upDestination) }
     }
 
     public func refresh() {
@@ -1657,11 +1666,21 @@ public final class ExplorerStore {
     // MARK: - Context Menu, Properties, Quick Look, Path Editor & Metadata
 
     public func showContextMenu(for target: ContextMenuTarget) {
+        // Anchor to the opening click. The pointer may already be moving into
+        // the submenu by the time SwiftUI mounts the overlay.
+        contextMenuPoint = nil
+        if let event = NSApp?.currentEvent, event.type == .rightMouseDown || event.type == .leftMouseDown,
+           let content = event.window?.contentView {
+            let p = content.convert(event.locationInWindow, from: nil)
+            contextMenuPoint = CGPoint(x: p.x - content.bounds.minX,
+                                       y: content.isFlipped ? p.y - content.bounds.minY : content.bounds.maxY - p.y)
+        }
         contextMenuTarget = target
     }
 
     public func dismissContextMenu() {
         contextMenuTarget = nil
+        contextMenuPoint = nil
     }
 
     public func showProperties(for url: URL) {

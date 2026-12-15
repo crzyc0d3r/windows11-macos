@@ -33,9 +33,6 @@ public struct MainExplorerWindowView: View {
         )
 
         ZStack {
-            WindowConfigurator(store: store)
-                .frame(width: 0, height: 0)
-
             QuickLookBridgeView(store: store)
                 .frame(width: 0, height: 0)
 
@@ -46,6 +43,7 @@ public struct MainExplorerWindowView: View {
                     store: store,
                     onMoveTabToNewWindow: onMoveTabToNewWindow
                 )
+                .zIndex(1)
 
                 if let errorMessage = store.lastErrorMessage {
                     errorBanner(message: errorMessage, theme: resolvedTheme)
@@ -67,6 +65,7 @@ public struct MainExplorerWindowView: View {
 
                 StatusBarView(store: store)
             }
+            .allowsHitTesting(store.contextMenuTarget == nil)
 
             FileOperationOverlayView(store: store)
             Win11ContextMenuOverlay(store: store, anchorPoint: contextMenuAnchorPoint)
@@ -74,6 +73,8 @@ public struct MainExplorerWindowView: View {
             PropertiesDialogView(store: store)
             SettingsOptionsDialogView(store: store)
         }
+        .ignoresSafeArea(.container, edges: .top)
+        .focusedSceneValue(store)
         .environment(\.fluentTheme, resolvedTheme)
         .preferredColorScheme(preferredColorScheme)
         .frame(minWidth: 920, minHeight: 580)

@@ -8,10 +8,11 @@ public struct Win11ContextMenuOverlay: View {
     public let anchorPoint: CGPoint?
 
     @Environment(\.fluentTheme) private var theme
-    @State private var measuredClickPoint: CGPoint?
     @State private var activeSubmenu: ContextSubmenu?
+    @Namespace private var menuSpace
+    @State private var rowOrigins: [ContextSubmenu: CGFloat] = [:]
     @State private var showMoreOptions: Bool = false
-    @State private var openWithApps: [AppChoice] = []
+    @State private var openWithApps: [AppChoice]?
     @State private var escapeMonitor: Any?
 
     private enum ContextSubmenu: Hashable {
@@ -30,47 +31,31 @@ public struct Win11ContextMenuOverlay: View {
     public var body: some View {
         if let target = store.contextMenuTarget {
             GeometryReader { geo in
-                let rawOrigin = resolvedOrigin(in: geo.size)
-                let menuWidth: CGFloat = 264
-                let estimatedHeight = estimatedMenuHeight(for: target)
-                let clampedX = min(max(12, rawOrigin.x), max(12, geo.size.width - menuWidth - 12))
-                let clampedY = min(max(12, rawOrigin.y), max(12, geo.size.height - estimatedHeight - 12))
-                let opensSubmenuLeft = (clampedX + menuWidth + 210) > geo.size.width
-
                 ZStack(alignment: .topLeading) {
-                    Color.black.opacity(0.001)
+                    Color.clear
                         .ignoresSafeArea()
+                        .contentShape(Rectangle())
                         .onTapGesture {
                             dismiss()
                         }
 
-                    MouseCoordinateProbe { point in
-                        if anchorPoint == nil && measuredClickPoint == nil {
-                            measuredClickPoint = point
+                    ContextMenuLayout(
+                        origin: resolvedOrigin(in: geo.size),
+                        rowOrigin: activeSubmenu.flatMap { rowOrigins[$0] } ?? 6
+                    ) {
+                        mainMenuCard(for: target, width: 264)
+                            .coordinateSpace(name: menuSpace)
+                        if let activeSubmenu {
+                            submenuPanel(for: activeSubmenu, target: target)
+                                .id(activeSubmenu)
                         }
                     }
-                    .frame(width: 1, height: 1)
-                    .allowsHitTesting(false)
-
-                    HStack(alignment: .top, spacing: 6) {
-                        if opensSubmenuLeft, let activeSubmenu {
-                            submenuPanel(for: activeSubmenu, target: target)
-                        }
-
-                        mainMenuCard(for: target, width: menuWidth)
-
-                        if !opensSubmenuLeft, let activeSubmenu {
-                            submenuPanel(for: activeSubmenu, target: target)
-                        }
-                    }
-                    .offset(
-                        x: opensSubmenuLeft && activeSubmenu != nil ? max(12, clampedX - 206) : clampedX,
-                        y: clampedY
-                    )
                 }
                 .task(id: target) {
                     activeSubmenu = nil
                     showMoreOptions = false
+                    openWithApps = nil
+                    store.syncClipboardFromSystem()
                     await loadOpenWithIfNeeded(for: target)
                 }
             }
@@ -79,30 +64,14 @@ public struct Win11ContextMenuOverlay: View {
             }
             .onDisappear {
                 removeEscapeMonitor()
-                measuredClickPoint = nil
+                activeSubmenu = nil
             }
         }
     }
 
     private func resolvedOrigin(in size: CGSize) -> CGPoint {
-        if let anchorPoint {
-            return anchorPoint
-        }
-        if let measuredClickPoint {
-            return measuredClickPoint
-        }
+        if let point = anchorPoint ?? store.contextMenuPoint { return point }
         return CGPoint(x: max(24, size.width * 0.34), y: max(24, size.height * 0.24))
-    }
-
-    private func estimatedMenuHeight(for target: ContextMenuTarget) -> CGFloat {
-        switch target {
-        case .item, .selection, .sidebarItem:
-            return showMoreOptions ? 560 : 450
-        case .background:
-            return 320
-        case .tab:
-            return 140
-        }
     }
 
     @ViewBuilder
@@ -133,10 +102,12 @@ public struct Win11ContextMenuOverlay: View {
         .background(
             MicaBackground(variant: .acrylic)
                 .clipShape(menuSurfaceShape)
+                .allowsHitTesting(false)
         )
         .overlay(
             menuSurfaceShape
                 .stroke(theme.palette.borderSubtle, lineWidth: 1)
+                .allowsHitTesting(false)
         )
         .shadow(
             color: Color.black.opacity(theme.colorScheme == .dark ? 0.45 : 0.16),
@@ -154,10 +125,10 @@ public struct Win11ContextMenuOverlay: View {
     private func itemMenuBody(items: [FileItem], isSidebar: Bool) -> some View {
         let primary = items[0]
         let urls = items.map(\.url)
-        let isTrash = store.activeTab.location == .recycleBin
+        let isTrash = !isSidebar && store.activeTab.location == .recycleBin
 
         if !isTrash {
-            topActionIconBar(items: items, urls: urls)
+            topActionIconBar(items: items, urls: urls, isSidebar: isSidebar)
             menuDivider()
         }
 
@@ -184,14 +155,18 @@ public struct Win11ContextMenuOverlay: View {
                 if items.count == 1 {
                     store.openItem(primary)
                 } else {
-                    for item in items where !item.isDirectory || item.isPackage {
-                        store.openItem(item)
+                    for item in items {
+                        if item.isDirectory && !item.isPackage {
+                            store.newTab(at: .folder(item.url))
+                        } else {
+                            store.openItem(item)
+                        }
                     }
                 }
                 dismiss()
             }
 
-            if items.count == 1 && (!primary.isDirectory || primary.isPackage) {
+            if items.count == 1 && (!primary.isDirectory || primary.isPackage) && openWithApps?.isEmpty != true {
                 submenuRow(title: "Open with", systemImage: "app.badge", submenu: .openWith)
             }
 
@@ -279,6 +254,7 @@ public struct Win11ContextMenuOverlay: View {
                 title: showMoreOptions ? "Show fewer options" : "Show more options",
                 systemImage: showMoreOptions ? "chevron.up.circle" : "ellipsis.circle"
             ) {
+                activeSubmenu = nil
                 showMoreOptions.toggle()
             }
 
@@ -300,12 +276,12 @@ public struct Win11ContextMenuOverlay: View {
         }
     }
 
-    private func topActionIconBar(items: [FileItem], urls: [URL]) -> some View {
+    private func topActionIconBar(items: [FileItem], urls: [URL], isSidebar: Bool) -> some View {
         let primary = items[0]
         let hasClipboard = store.clipboardPayload != nil
         let showPaste = hasClipboard && (primary.isDirectory && !primary.isPackage || store.activeTab.location.urlIfFolder != nil)
 
-        return HStack(spacing: 4) {
+        return HStack(spacing: 2) {
             actionIconTile(title: "Cut", systemImage: "scissors") {
                 store.cutItems(urls: urls)
                 dismiss()
@@ -324,9 +300,11 @@ public struct Win11ContextMenuOverlay: View {
                     dismiss()
                 }
             }
-            actionIconTile(title: "Rename", systemImage: "pencil", isEnabled: items.count == 1) {
-                store.beginInlineRename(for: primary.url)
-                dismiss()
+            if !isSidebar && items.count == 1 && store.activeTab.location.supportsFolderLayout {
+                actionIconTile(title: "Rename", systemImage: "pencil") {
+                    store.beginInlineRename(for: primary.url)
+                    dismiss()
+                }
             }
             actionIconTile(title: "Share", systemImage: "square.and.arrow.up") {
                 if !store.snapshotMode {
@@ -341,7 +319,7 @@ public struct Win11ContextMenuOverlay: View {
                 dismiss()
             }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .padding(.vertical, 4)
     }
 
@@ -363,32 +341,30 @@ public struct Win11ContextMenuOverlay: View {
 
     @ViewBuilder
     private func backgroundMenuBody(location: ExplorerLocation) -> some View {
-        submenuRow(title: "View", systemImage: "square.grid.2x2", submenu: .viewMode)
-        submenuRow(title: "Sort by", systemImage: "arrow.up.arrow.down", submenu: .sortBy)
-        submenuRow(title: "Group by", systemImage: "rectangle.3.group", submenu: .groupBy)
-
-        menuDivider()
+        if location.supportsFolderLayout {
+            submenuRow(title: "View", systemImage: "square.grid.2x2", submenu: .viewMode)
+            submenuRow(title: "Sort by", systemImage: "arrow.up.arrow.down", submenu: .sortBy)
+            submenuRow(title: "Group by", systemImage: "rectangle.3.group", submenu: .groupBy)
+            menuDivider()
+        }
 
         menuRow(title: "Refresh", systemImage: "arrow.clockwise", shortcut: "⌘R") {
             store.refresh()
             dismiss()
         }
 
-        menuRow(
-            title: "Paste",
-            systemImage: "doc.on.clipboard",
-            shortcut: "⌘V",
-            isEnabled: store.clipboardPayload != nil && location.urlIfFolder != nil
-        ) {
-            store.pasteIntoCurrentFolder()
-            dismiss()
-        }
-
-        menuDivider()
-
-        submenuRow(title: "New", systemImage: "plus.circle", submenu: .newItem)
-
         if let folderURL = location.urlIfFolder {
+            menuRow(
+                title: "Paste",
+                systemImage: "doc.on.clipboard",
+                shortcut: "⌘V",
+                isEnabled: store.clipboardPayload != nil
+            ) {
+                store.paste(into: folderURL)
+                dismiss()
+            }
+            menuDivider()
+            submenuRow(title: "New", systemImage: "plus.circle", submenu: .newItem)
             menuRow(title: "Open in Terminal", systemImage: "terminal") {
                 if !store.snapshotMode {
                     InspectorFormatters.openInTerminal(url: folderURL, isDirectory: true)
@@ -425,29 +401,31 @@ public struct Win11ContextMenuOverlay: View {
         VStack(alignment: .leading, spacing: 2) {
             switch submenu {
             case .openWith:
-                if let targetItem = primaryItem(from: target) {
-                    if openWithApps.isEmpty {
-                        menuRow(title: "Preview", systemImage: "doc.text.image") {
-                            store.openItem(targetItem.url, withApplication: URL(fileURLWithPath: "/System/Applications/Preview.app"))
-                            dismiss()
-                        }
-                        menuRow(title: "TextEdit", systemImage: "doc.plaintext") {
-                            store.openItem(targetItem.url, withApplication: URL(fileURLWithPath: "/System/Applications/TextEdit.app"))
-                            dismiss()
-                        }
-                    } else {
+                if let targetItem = primaryItem(from: target), let openWithApps {
+                    let commands = VStack(alignment: .leading, spacing: 2) {
                         ForEach(openWithApps) { app in
-                            menuRow(title: app.name, systemImage: "app") {
+                            submenuCommand(title: app.name, systemImage: "app") {
                                 store.openItem(targetItem.url, withApplication: app.url)
                                 dismiss()
                             }
                         }
                     }
+                    if openWithApps.count > 12 {
+                        ScrollView { commands }
+                            .frame(height: 360)
+                    } else {
+                        commands
+                    }
+                } else {
+                    Text("Looking for apps…")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(theme.palette.textSecondary)
+                        .frame(height: 28)
                 }
 
             case .viewMode:
                 ForEach(ViewMode.allCases, id: \.self) { mode in
-                    menuRow(
+                    submenuCommand(
                         title: mode.displayTitle,
                         systemImage: mode.iconSystemName,
                         isChecked: store.activeTab.viewMode == mode
@@ -459,7 +437,7 @@ public struct Win11ContextMenuOverlay: View {
 
             case .sortBy:
                 ForEach(SortField.allCases, id: \.self) { field in
-                    menuRow(
+                    submenuCommand(
                         title: field.displayTitle,
                         systemImage: "arrow.up.arrow.down",
                         isChecked: store.activeTab.sortField == field
@@ -469,7 +447,7 @@ public struct Win11ContextMenuOverlay: View {
                     }
                 }
                 menuDivider()
-                menuRow(
+                submenuCommand(
                     title: "Ascending",
                     systemImage: "arrow.up",
                     isChecked: store.activeTab.sortOrder == .ascending
@@ -477,7 +455,7 @@ public struct Win11ContextMenuOverlay: View {
                     store.setSort(field: store.activeTab.sortField, order: .ascending)
                     dismiss()
                 }
-                menuRow(
+                submenuCommand(
                     title: "Descending",
                     systemImage: "arrow.down",
                     isChecked: store.activeTab.sortOrder == .descending
@@ -488,7 +466,7 @@ public struct Win11ContextMenuOverlay: View {
 
             case .groupBy:
                 ForEach(GroupByField.allCases, id: \.self) { group in
-                    menuRow(
+                    submenuCommand(
                         title: group.displayTitle,
                         systemImage: "rectangle.3.group",
                         isChecked: store.activeTab.groupBy == group
@@ -499,28 +477,28 @@ public struct Win11ContextMenuOverlay: View {
                 }
 
             case .newItem:
-                menuRow(title: "Folder", systemImage: "folder.badge.plus") {
+                submenuCommand(title: "Folder", systemImage: "folder.badge.plus") {
                     store.newFolder()
                     dismiss()
                 }
                 menuDivider()
-                menuRow(title: "Text Document (.txt)", systemImage: "doc.plaintext") {
+                submenuCommand(title: "Text Document (.txt)", systemImage: "doc.plaintext") {
                     store.newFile(named: "New Text Document", fileExtension: "txt")
                     dismiss()
                 }
-                menuRow(title: "Markdown Document (.md)", systemImage: "doc.text") {
+                submenuCommand(title: "Markdown Document (.md)", systemImage: "doc.text") {
                     store.newFile(named: "README", fileExtension: "md")
                     dismiss()
                 }
-                menuRow(title: "JSON File (.json)", systemImage: "curlybraces") {
+                submenuCommand(title: "JSON File (.json)", systemImage: "curlybraces") {
                     store.newFile(named: "data", fileExtension: "json")
                     dismiss()
                 }
-                menuRow(title: "Shell Script (.sh)", systemImage: "terminal") {
+                submenuCommand(title: "Shell Script (.sh)", systemImage: "terminal") {
                     store.newFile(named: "script", fileExtension: "sh")
                     dismiss()
                 }
-                menuRow(title: "Rich Text Document (.rtf)", systemImage: "doc.richtext") {
+                submenuCommand(title: "Rich Text Document (.rtf)", systemImage: "doc.richtext") {
                     store.newFile(named: "Document", fileExtension: "rtf")
                     dismiss()
                 }
@@ -532,10 +510,12 @@ public struct Win11ContextMenuOverlay: View {
         .background(
             MicaBackground(variant: .acrylic)
                 .clipShape(menuSurfaceShape)
+                .allowsHitTesting(false)
         )
         .overlay(
             menuSurfaceShape
                 .stroke(theme.palette.borderSubtle, lineWidth: 1)
+                .allowsHitTesting(false)
         )
         .shadow(
             color: Color.black.opacity(theme.colorScheme == .dark ? 0.45 : 0.16),
@@ -549,7 +529,6 @@ public struct Win11ContextMenuOverlay: View {
         title: String,
         systemImage: String,
         shortcut: String? = nil,
-        isChecked: Bool = false,
         isEnabled: Bool = true,
         isDestructive: Bool = false,
         action: @escaping () -> Void
@@ -558,22 +537,41 @@ public struct Win11ContextMenuOverlay: View {
             title: title,
             systemImage: systemImage,
             shortcut: shortcut,
-            isChecked: isChecked,
+            isChecked: false,
             hasSubmenu: false,
             isSubmenuOpen: false,
             isEnabled: isEnabled,
             isDestructive: isDestructive,
-            onHoverChanged: { hovering in
-                if hovering {
-                    activeSubmenu = nil
-                }
-            },
+            onHoverSettled: { activeSubmenu = nil },
+            action: action
+        )
+    }
+
+    // Child rows cannot participate in the parent's hover selection. Otherwise
+    // entering the flyout removes the very button the pointer is aiming for.
+    private func submenuCommand(
+        title: String,
+        systemImage: String,
+        isChecked: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        ContextMenuRowButton(
+            title: title,
+            systemImage: systemImage,
+            shortcut: nil,
+            isChecked: isChecked,
+            hasSubmenu: false,
+            isSubmenuOpen: false,
+            isEnabled: true,
+            isDestructive: false,
+            onHoverSettled: nil,
             action: action
         )
     }
 
     private func submenuRow(title: String, systemImage: String, submenu: ContextSubmenu) -> some View {
-        ContextMenuRowButton(
+        let space = menuSpace
+        return ContextMenuRowButton(
             title: title,
             systemImage: systemImage,
             shortcut: nil,
@@ -582,15 +580,14 @@ public struct Win11ContextMenuOverlay: View {
             isSubmenuOpen: activeSubmenu == submenu,
             isEnabled: true,
             isDestructive: false,
-            onHoverChanged: { hovering in
-                if hovering {
-                    activeSubmenu = submenu
-                }
-            },
-            action: {
-                activeSubmenu = activeSubmenu == submenu ? nil : submenu
-            }
+            onHoverSettled: { activeSubmenu = submenu },
+            action: { activeSubmenu = submenu }
         )
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            geometry.frame(in: .named(space)).minY
+        } action: { y in
+            rowOrigins[submenu] = y
+        }
     }
 
     private func menuDivider() -> some View {
@@ -614,13 +611,21 @@ public struct Win11ContextMenuOverlay: View {
     }
 
     private func loadOpenWithIfNeeded(for target: ContextMenuTarget) async {
-        guard let item = primaryItem(from: target), !item.isDirectory || item.isPackage else {
-            openWithApps = []
-            return
+        guard let item = primaryItem(from: target), !item.isDirectory || item.isPackage else { return }
+        let url = item.url
+        let choices: [AppChoice]
+        if store.snapshotMode {
+            choices = await store.loadMetadata(for: url)?.openWithApps ?? []
+        } else {
+            // The menu needs registered applications only, never a scan of the file's contents.
+            choices = await Task.detached(priority: .userInitiated) {
+                MetadataService.resolveOpenWithApps(for: url, isDirectory: false).choices
+            }.value
         }
-        let info = await InspectorMetadataLoader.load(for: item, store: store)
-        if !Task.isCancelled {
-            openWithApps = info.metadata.openWithApps
+        guard !Task.isCancelled else { return }
+        openWithApps = choices
+        if choices.isEmpty && activeSubmenu == .openWith {
+            activeSubmenu = nil
         }
     }
 
@@ -647,6 +652,37 @@ public struct Win11ContextMenuOverlay: View {
             NSEvent.removeMonitor(escapeMonitor)
             self.escapeMonitor = nil
         }
+    }
+}
+
+/// Place the two panels independently so opening a submenu never moves its parent.
+private struct ContextMenuLayout: Layout {
+    let origin: CGPoint
+    let rowOrigin: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let menu = subviews.first else { return }
+        let inside = bounds.insetBy(dx: 12, dy: 12)
+        let size = menu.sizeThatFits(.unspecified)
+        let x = max(inside.minX, min(bounds.minX + origin.x, inside.maxX - size.width))
+        let y = max(inside.minY, min(bounds.minY + origin.y, inside.maxY - size.height))
+        menu.place(at: CGPoint(x: x, y: y), anchor: .topLeading, proposal: ProposedViewSize(size))
+
+        guard subviews.count > 1 else { return }
+        let flyout = subviews[1]
+        let flyoutSize = flyout.sizeThatFits(.unspecified)
+        let right = x + size.width + 6
+        let left = x - 6 - flyoutSize.width
+        let fitsRight = right + flyoutSize.width <= inside.maxX
+        let preferRight = fitsRight || (left < inside.minX && inside.maxX - right > x - inside.minX)
+        let flyoutX = preferRight ? min(right, inside.maxX - flyoutSize.width) : max(inside.minX, left)
+        // Align the first child row with the trigger, allowing for panel padding.
+        let flyoutY = max(inside.minY, min(y + rowOrigin - 6, inside.maxY - flyoutSize.height))
+        flyout.place(at: CGPoint(x: flyoutX, y: flyoutY), anchor: .topLeading, proposal: ProposedViewSize(flyoutSize))
     }
 }
 
@@ -681,8 +717,10 @@ private struct ContextIconTileButton: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(isHovered && isEnabled ? theme.palette.hoverFill : Color.clear)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
         .disabled(!isEnabled)
         .onHover { hovering in
             isHovered = hovering
@@ -699,7 +737,7 @@ private struct ContextMenuRowButton: View {
     let isSubmenuOpen: Bool
     let isEnabled: Bool
     let isDestructive: Bool
-    let onHoverChanged: (Bool) -> Void
+    let onHoverSettled: (() -> Void)?
     let action: () -> Void
 
     @Environment(\.fluentTheme) private var theme
@@ -742,10 +780,18 @@ private struct ContextMenuRowButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
         .disabled(!isEnabled)
-        .onHover { hovering in
-            isHovered = hovering
-            onHoverChanged(hovering)
+        .onHover { isHovered = $0 }
+        .task(id: isHovered) {
+            guard isHovered, let onHoverSettled else { return }
+            // Allow diagonal travel over neighboring rows into the open flyout.
+            do {
+                try await Task.sleep(for: .milliseconds(190))
+            } catch {
+                return
+            }
+            onHoverSettled()
         }
     }
 
@@ -757,43 +803,5 @@ private struct ContextMenuRowButton: View {
             return theme.palette.dangerRed
         }
         return theme.palette.textPrimary
-    }
-}
-
-private struct MouseCoordinateProbe: NSViewRepresentable {
-    let onLocate: (CGPoint) -> Void
-
-    func makeNSView(context: Context) -> NSView {
-        ProbeView(onLocate: onLocate)
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {}
-
-    private final class ProbeView: NSView {
-        let onLocate: (CGPoint) -> Void
-        var didReport = false
-
-        init(onLocate: @escaping (CGPoint) -> Void) {
-            self.onLocate = onLocate
-            super.init(frame: .zero)
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard !didReport, let window, let contentView = window.contentView else { return }
-            didReport = true
-            let windowPoint = window.mouseLocationOutsideOfEventStream
-            let bounds = contentView.bounds
-            guard bounds.contains(windowPoint) else { return }
-            let swiftUIPoint = CGPoint(x: windowPoint.x, y: bounds.height - windowPoint.y)
-            Task { @MainActor in
-                onLocate(swiftUIPoint)
-            }
-        }
     }
 }

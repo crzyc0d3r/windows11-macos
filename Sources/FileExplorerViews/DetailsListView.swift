@@ -238,11 +238,6 @@ public struct DetailsListView: View {
             guard item.isDirectory && !item.isPackage else { return false }
             return ExplorerDropHelper.handleDrop(providers: providers, into: item.url, store: store)
         }
-        .overlay {
-            RightClickHandlerOverlay {
-                ItemInteractionHandler.handleRightClick(item: item, store: store, onFocusCanvas: onFocusCanvas)
-            }
-        }
     }
 
     @ViewBuilder

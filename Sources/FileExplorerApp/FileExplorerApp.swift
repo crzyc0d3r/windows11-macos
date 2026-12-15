@@ -1,4 +1,5 @@
 import AppKit
+import FileExplorerChrome
 import FileExplorerCore
 import FileExplorerDesign
 import Observation
@@ -76,6 +77,11 @@ final class ExplorerWindowCoordinator {
 }
 
 final class ExplorerAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        ShellPresence.quitsWithLastWindow
+            && !ExplorerWindowCoordinator.shared.windows.contains { !$0.store.activeOperations.isEmpty }
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         let folderURLs = urls.map { url in
             url.hasDirectoryPath ? url : url.deletingLastPathComponent()
@@ -91,12 +97,16 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct FileExplorerApp: App {
     @NSApplicationDelegateAdaptor(ExplorerAppDelegate.self) private var appDelegate
-    @State private var primaryStore = ExplorerStore()
+    @State private var primaryStore: ExplorerStore
     @State private var coordinator = ExplorerWindowCoordinator.shared
     @Environment(\.openWindow) private var openWindow
 
     init() {
         Self.handleCLIIfRequested()
+        // A shell update can reopen the tabs without changing the user's startup preference.
+        _primaryStore = State(initialValue: ExplorerStore(
+            restoreSessionOnce: CommandLine.arguments.contains("--restore-session")
+        ))
     }
 
     var body: some Scene {
@@ -115,7 +125,7 @@ struct FileExplorerApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 820)
         .commands {
-            explorerMenuCommands
+            ExplorerMenuCommands(coordinator: coordinator, primaryStore: primaryStore)
         }
 
         WindowGroup(id: "detached-explorer", for: UUID.self) { $sessionID in
@@ -149,11 +159,21 @@ struct FileExplorerApp: App {
         let session = coordinator.createWindow(detachedTab: tab)
         openWindow(id: "detached-explorer", value: session.id)
     }
+}
 
-    // MARK: - macOS Menu Bar Commands
+// MARK: - macOS Menu Bar Commands
 
-    @CommandsBuilder
-    private var explorerMenuCommands: some Commands {
+private struct ExplorerMenuCommands: Commands {
+    let coordinator: ExplorerWindowCoordinator
+    let primaryStore: ExplorerStore
+    @Environment(\.openWindow) private var openWindow
+    @FocusedValue(ExplorerStore.self) private var focusedStore
+
+    private var activeStore: ExplorerStore {
+        focusedStore ?? coordinator.activeStore ?? primaryStore
+    }
+
+    var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Tab") {
                 activeStore.newTab(at: .home, activate: true)
@@ -171,12 +191,13 @@ struct FileExplorerApp: App {
             }
             .keyboardShortcut("n", modifiers: [.command, .shift])
 
-            Divider()
-
-            Button("Close Tab") {
-                activeStore.closeTab(id: activeStore.activeTabID)
+            if activeStore.tabs.count > 1 {
+                Divider()
+                Button("Close Tab") {
+                    activeStore.closeTab(id: activeStore.activeTabID)
+                }
+                .keyboardShortcut("w", modifiers: .command)
             }
-            .keyboardShortcut("w", modifiers: .command)
 
             Divider()
 
@@ -256,11 +277,13 @@ struct FileExplorerApp: App {
             .disabled(activeStore.selectedItems.isEmpty)
         }
 
-        CommandMenu("View") {
+        // Add Explorer actions to the system View menu alongside its standard commands.
+        CommandGroup(before: .toolbar) {
             ForEach(ViewMode.allCases, id: \.self) { mode in
                 Button(mode.displayTitle) {
                     activeStore.setViewMode(mode)
                 }
+                .disabled(!activeStore.activeTab.location.supportsFolderLayout)
             }
 
             Divider()
@@ -324,7 +347,7 @@ struct FileExplorerApp: App {
                 activeStore.navigate(to: .home)
             }
 
-            Button("This Mac") {
+            Button(ExplorerLocation.thisPC.displayTitle) {
                 activeStore.navigate(to: .thisPC)
             }
 
@@ -337,13 +360,11 @@ struct FileExplorerApp: App {
             }
         }
     }
+}
 
-    private var activeStore: ExplorerStore {
-        coordinator.activeStore ?? primaryStore
-    }
+// MARK: - CLI Modes
 
-    // MARK: - CLI Modes
-
+extension FileExplorerApp {
     private static func handleCLIIfRequested() {
         let args = Array(CommandLine.arguments.dropFirst())
 

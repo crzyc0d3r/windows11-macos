@@ -3,13 +3,13 @@ import FileExplorerCore
 import FileExplorerDesign
 import SwiftUI
 
-/// Windows 11 24H2 Command Bar (~48px tall) positioned directly below `AddressBarRowView`.
+/// Command groups directly below the address row.
 struct CommandBarView: View {
     let store: ExplorerStore
 
     @Environment(\.fluentTheme) private var theme
 
-    private let barHeight: CGFloat = 48
+    private let barHeight: CGFloat = 47
 
     var body: some View {
         HStack(spacing: 4) {
@@ -25,11 +25,11 @@ struct CommandBarView: View {
 
             Spacer(minLength: 8)
 
-            rightPanePills
+            detailsButton
                 .fixedSize(horizontal: true, vertical: false)
                 .layoutPriority(1)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .frame(height: barHeight)
         .background(theme.palette.commandBar)
         .overlay(alignment: .bottom) {
@@ -88,41 +88,33 @@ struct CommandBarView: View {
 
             toolbarDivider
 
-            HStack(spacing: 2) {
-                ChromeIconButton(
-                    systemName: "scissors",
-                    size: 32,
-                    iconSize: 13.5,
+            HStack(spacing: 16) {
+                CommandIconButton(
+                    symbol: .cut,
                     isEnabled: hasSelection,
                     tooltip: "Cut (⌘X)"
                 ) {
                     store.cutSelectedItems()
                 }
 
-                ChromeIconButton(
-                    systemName: "doc.on.doc",
-                    size: 32,
-                    iconSize: 13.5,
+                CommandIconButton(
+                    symbol: .copy,
                     isEnabled: hasSelection,
                     tooltip: "Copy (⌘C)"
                 ) {
                     store.copySelectedItems()
                 }
 
-                ChromeIconButton(
-                    systemName: "doc.on.clipboard",
-                    size: 32,
-                    iconSize: 13.5,
+                CommandIconButton(
+                    symbol: .paste,
                     isEnabled: store.clipboardPayload != nil && canCreateInLocation,
                     tooltip: "Paste (⌘V)"
                 ) {
                     store.pasteIntoCurrentFolder()
                 }
 
-                ChromeIconButton(
-                    systemName: "pencil",
-                    size: 32,
-                    iconSize: 13.5,
+                CommandIconButton(
+                    symbol: .rename,
                     isEnabled: primarySelection != nil,
                     tooltip: "Rename (F2)"
                 ) {
@@ -137,10 +129,8 @@ struct CommandBarView: View {
                     isDisabled: !hasSelection
                 )
 
-                ChromeIconButton(
-                    systemName: "trash",
-                    size: 32,
-                    iconSize: 13.5,
+                CommandIconButton(
+                    symbol: .delete,
                     isEnabled: hasSelection,
                     tooltip: "Delete (⌘⌫)"
                 ) {
@@ -152,11 +142,10 @@ struct CommandBarView: View {
 
             sortMenu
             viewMenu
+            toolbarDivider
             moreMenu
         }
     }
-
-    // MARK: - + New ▾ Menu
 
     private func newMenu(isEnabled: Bool) -> some View {
         CommandBarPopupButton(
@@ -164,50 +153,21 @@ struct CommandBarView: View {
             tooltip: "Create a new item in the current folder",
             menuBuilder: { buildNewNSMenu() }
         ) {
-            HStack(spacing: 5) {
-                Image(systemName: "plus.circle.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(isEnabled ? theme.palette.accentBlue : theme.palette.textSecondary.opacity(0.4))
-                Text("New")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(isEnabled ? theme.palette.textPrimary : theme.palette.textSecondary.opacity(0.4))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(isEnabled ? theme.palette.textSecondary : theme.palette.textSecondary.opacity(0.4))
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 32)
+            menuLabel(.new, title: "New", width: 76)
+                .opacity(isEnabled ? 1 : 0.4)
         }
     }
-
-    // MARK: - ⇅ Sort ▾ Menu
 
     private var sortMenu: some View {
         CommandBarPopupButton(
-            isEnabled: true,
+            isEnabled: store.activeTab.location.supportsFolderLayout,
             tooltip: "Sort and group items",
             menuBuilder: { buildSortNSMenu() }
         ) {
-            HStack(spacing: 5) {
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 12, weight: .medium))
-                Text("Sort")
-                    .font(.system(size: 12.5, weight: .regular))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(theme.palette.textSecondary)
-            }
-            .foregroundStyle(theme.palette.textPrimary)
-            .padding(.horizontal, 8)
-            .frame(height: 32)
+            menuLabel(.sort, title: "Sort", width: 76)
+                .opacity(store.activeTab.location.supportsFolderLayout ? 1 : 0.4)
         }
     }
-
-    // MARK: - ⊞ View ▾ Menu
 
     private var viewMenu: some View {
         CommandBarPopupButton(
@@ -215,21 +175,22 @@ struct CommandBarView: View {
             tooltip: "Change layout and visibility options",
             menuBuilder: { buildViewNSMenu() }
         ) {
-            HStack(spacing: 5) {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 12, weight: .medium))
-                Text("View")
-                    .font(.system(size: 12.5, weight: .regular))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(theme.palette.textSecondary)
-            }
-            .foregroundStyle(theme.palette.textPrimary)
-            .padding(.horizontal, 8)
-            .frame(height: 32)
+            menuLabel(.view, title: "View", width: 80)
         }
+    }
+
+    private func menuLabel(_ symbol: CommandSymbol, title: String, width: CGFloat) -> some View {
+        HStack(spacing: 7) {
+            CommandIcon(symbol: symbol)
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundStyle(theme.palette.textPrimary)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8, weight: .regular))
+                .foregroundStyle(theme.palette.textPrimary.opacity(0.8))
+        }
+        .frame(width: width, height: 32)
+        .contentShape(Rectangle())
     }
 
     // MARK: - ⋯ More Menu
@@ -329,17 +290,18 @@ struct CommandBarView: View {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        for mode in ViewMode.allCases {
-            menu.addItem(makeActionItem(
-                title: mode.displayTitle,
-                systemImage: mode.iconSystemName,
-                isChecked: store.activeTab.viewMode == mode
-            ) {
-                store.setViewMode(mode)
-            })
+        if store.activeTab.location.supportsFolderLayout {
+            for mode in ViewMode.allCases {
+                menu.addItem(makeActionItem(
+                    title: mode.displayTitle,
+                    systemImage: mode.iconSystemName,
+                    isChecked: store.activeTab.viewMode == mode
+                ) {
+                    store.setViewMode(mode)
+                })
+            }
+            menu.addItem(.separator())
         }
-
-        menu.addItem(.separator())
 
         menu.addItem(makeActionItem(
             title: "Compact view",
@@ -483,33 +445,17 @@ struct CommandBarView: View {
         return item
     }
 
-    // MARK: - Right Details / Preview Toggle Pill
-
-    private var rightPanePills: some View {
-        HStack(spacing: 4) {
-            PaneTogglePillButton(
-                title: "Details",
-                systemName: "sidebar.right",
-                isActive: store.settings.rightPaneMode == .details
-            ) {
-                store.setRightPaneMode(.details)
-            }
-
-            PaneTogglePillButton(
-                title: "Preview",
-                systemName: "eye",
-                isActive: store.settings.rightPaneMode == .preview
-            ) {
-                store.setRightPaneMode(.preview)
-            }
+    private var detailsButton: some View {
+        PaneTogglePillButton(isActive: store.settings.rightPaneMode == .details) {
+            store.setRightPaneMode(.details)
         }
     }
 
     private var toolbarDivider: some View {
         Rectangle()
             .fill(theme.palette.borderSubtle)
-            .frame(width: 1, height: 20)
-            .padding(.horizontal, 4)
+            .frame(width: 1, height: 32)
+            .padding(.horizontal, 6)
     }
 }
 
@@ -620,8 +566,6 @@ private struct CommandBarTextButton: View {
 }
 
 private struct PaneTogglePillButton: View {
-    let title: String
-    let systemName: String
     let isActive: Bool
     let action: () -> Void
 
@@ -630,31 +574,141 @@ private struct PaneTogglePillButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: systemName)
-                    .font(.system(size: 12, weight: .medium))
-                Text(title)
-                    .font(.system(size: 12, weight: isActive ? .semibold : .regular))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 7) {
+                CommandIcon(symbol: .details)
+                Text("Details")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.palette.textPrimary)
             }
-            .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(isActive ? theme.palette.accentBlue : theme.palette.textPrimary)
-            .padding(.horizontal, 10)
-            .frame(height: 30)
+            .padding(.horizontal, 12)
+            .frame(height: 32)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: theme.cornerRadiusSmall, style: .continuous)
                     .fill(isActive ? theme.palette.selectionFill : (isHovered ? theme.palette.hoverFill : .clear))
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(isActive ? theme.palette.accentBlue.opacity(0.35) : .clear, lineWidth: 1)
-            )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering in
-            isHovered = hovering
+        .onHover { isHovered = $0 }
+        .accessibilityValue(isActive ? "Shown" : "Hidden")
+        .help("Toggle Details pane")
+    }
+}
+
+struct CommandIconButton: View {
+    let symbol: CommandSymbol
+    let isEnabled: Bool
+    let tooltip: String
+    let action: () -> Void
+
+    @Environment(\.fluentTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            CommandIcon(symbol: symbol)
+                .opacity(isEnabled ? 1 : 0.36)
+                .frame(width: 32, height: 32)
+                .background(
+                    RoundedRectangle(cornerRadius: theme.cornerRadiusSmall, style: .continuous)
+                        .fill(isEnabled && isHovered ? theme.palette.hoverFill : .clear)
+                )
+                .contentShape(Rectangle())
         }
-        .help("Toggle \(title) pane")
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(tooltip)
+        .help(tooltip)
+    }
+}
+
+enum CommandSymbol {
+    case new, cut, copy, paste, rename, share, delete, sort, view, details
+}
+
+/// Two-color strokes on a 16-point grid. Keep pixel-aligned edges on both
+/// standard and high-density displays, including when the toolbar is disabled.
+private struct CommandIcon: View {
+    let symbol: CommandSymbol
+    @Environment(\.fluentTheme) private var theme
+
+    var body: some View {
+        let ink = theme.palette.textPrimary.opacity(0.9)
+        let accent = theme.palette.accentBlue
+        Canvas { context, _ in
+            let stroke = StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round)
+            func line(_ points: [(CGFloat, CGFloat)], _ color: Color = ink) {
+                var path = Path()
+                path.addLines(points.map { CGPoint(x: $0.0, y: $0.1) })
+                context.stroke(path, with: .color(color), style: stroke)
+            }
+            func box(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat, _ color: Color = ink) {
+                let rect = CGRect(x: x, y: y, width: width, height: height)
+                context.stroke(Path(roundedRect: rect, cornerRadius: 2), with: .color(color), style: stroke)
+            }
+            func circle(_ x: CGFloat, _ y: CGFloat, _ diameter: CGFloat, _ color: Color) {
+                let rect = CGRect(x: x, y: y, width: diameter, height: diameter)
+                context.stroke(Path(ellipseIn: rect), with: .color(color), style: stroke)
+            }
+
+            switch symbol {
+            case .new:
+                circle(0.5, 0.5, 14, ink)
+                line([(4.5, 7.5), (10.5, 7.5)], accent)
+                line([(7.5, 4.5), (7.5, 10.5)], accent)
+            case .cut:
+                line([(1.5, 0.5), (10.5, 11)])
+                line([(14.5, 0.5), (5.5, 11)])
+                circle(1.5, 10.5, 5, accent)
+                circle(9.5, 10.5, 5, accent)
+            case .copy:
+                box(5.5, 1.5, 9, 10)
+                var path = Path()
+                path.move(to: CGPoint(x: 2, y: 4.5))
+                path.addQuadCurve(to: CGPoint(x: 1.5, y: 6.5), control: CGPoint(x: 1.5, y: 5))
+                path.addLine(to: CGPoint(x: 1.5, y: 12))
+                path.addQuadCurve(to: CGPoint(x: 4, y: 14.5), control: CGPoint(x: 1.5, y: 14.5))
+                path.addLine(to: CGPoint(x: 10.5, y: 14.5))
+                context.stroke(path, with: .color(accent), style: stroke)
+            case .paste:
+                box(4.5, 0.5, 6, 3)
+                line([(3, 1.5), (1.5, 1.5), (1.5, 13.5), (4, 13.5)])
+                line([(12, 1.5), (13.5, 1.5), (13.5, 4)])
+                box(6.5, 5.5, 8, 10, accent)
+            case .rename:
+                box(0.5, 2.5, 15, 11)
+                line([(3, 10.5), (5.5, 5.5), (8, 10.5)])
+                line([(4.5, 9), (6.5, 9)])
+                line([(10.5, 0.5), (10.5, 15.5)], accent)
+                line([(9, 0.5), (12, 0.5)], accent)
+                line([(9, 15.5), (12, 15.5)], accent)
+            case .share:
+                line([(5, 3.5), (1.5, 3.5), (1.5, 14.5), (12.5, 14.5), (12.5, 10.5)])
+                line([(5, 9), (6.5, 5.5), (10.5, 4), (10.5, 1), (15, 5), (10.5, 9), (10.5, 6.5), (7.5, 7), (5, 9)], accent)
+            case .delete:
+                line([(1, 3.5), (15, 3.5)])
+                line([(5.5, 2), (5.5, 0.5), (10.5, 0.5), (10.5, 2)])
+                line([(2.5, 4), (3.5, 14.5), (12.5, 14.5), (13.5, 4)])
+                line([(6.5, 6.5), (6.5, 11.5)])
+                line([(9.5, 6.5), (9.5, 11.5)])
+            case .sort:
+                line([(4.5, 2.5), (4.5, 13.5)])
+                line([(1, 6), (4.5, 2.5), (8, 6)])
+                line([(11.5, 2.5), (11.5, 13.5)], accent)
+                line([(8, 10), (11.5, 13.5), (15, 10)], accent)
+            case .view:
+                box(1.5, 2.5, 13, 9)
+                line([(3.5, 13.5), (12.5, 13.5)])
+            case .details:
+                box(0.5, 2.5, 15, 11)
+                line([(9.5, 3), (9.5, 13)], accent)
+                for y: CGFloat in [5.5, 8.5, 11.5] {
+                    line([(11.5, y), (13.5, y)], accent)
+                }
+            }
+        }
+        .frame(width: 16, height: 16)
+        .accessibilityHidden(true)
     }
 }

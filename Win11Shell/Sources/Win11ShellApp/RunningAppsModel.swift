@@ -39,7 +39,10 @@ public final class RunningAppsModel {
     public var onWindowsMutated: (@MainActor () -> Void)?
 
     private let configStore: Win11ConfigStore
-    private var lastTrayExtrasRefreshAt: TimeInterval = 0
+    @ObservationIgnored private var lastTrayExtrasRefreshAt: TimeInterval = 0
+    @ObservationIgnored private var refreshingTrayExtras = false
+    @ObservationIgnored private var refreshingRecentFiles = false
+    @ObservationIgnored private var refreshingCatalog = false
     public var config: Win11Config {
         didSet {
             try? configStore.save(config)
@@ -54,7 +57,6 @@ public final class RunningAppsModel {
         self.configStore = configStore
         self.config = configStore.load()
         refreshInstalledApps()
-        refreshRecentFiles()
         refreshAll()
         startObserving()
     }
@@ -71,7 +73,8 @@ public final class RunningAppsModel {
         for name in names {
             let obs = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.refreshAll()
+                    self?.refreshAll(forceTrayExtras: name == NSWorkspace.didLaunchApplicationNotification
+                        || name == NSWorkspace.didTerminateApplicationNotification)
                 }
             }
             observers.append(obs)
@@ -87,16 +90,45 @@ public final class RunningAppsModel {
     public func refreshAll(forceTrayExtras: Bool = false) {
         guard !isUserInteractingWithWindow else { return }
         refreshTaskbarItems()
+        refreshTrayExtras(force: forceTrayExtras)
+    }
+
+    private func refreshTrayExtras(force: Bool) {
         let now = ProcessInfo.processInfo.systemUptime
-        if forceTrayExtras || lastTrayExtrasRefreshAt == 0 || (now - lastTrayExtrasRefreshAt) >= 10.0 {
-            lastTrayExtrasRefreshAt = now
-            trayExtras = AccessibilityBridge.readTrayExtras(
-                excludingBundleIDs: ["com.hackedple.win11shell", "com.apple.finder"]
-            )
+        guard !refreshingTrayExtras,
+              force || lastTrayExtrasRefreshAt == 0 || now - lastTrayExtrasRefreshAt >= 5 else { return }
+        lastTrayExtrasRefreshAt = now
+        refreshingTrayExtras = true
+        Task { [weak self] in
+            let extras = await AccessibilityBridge.readTrayExtras()
+            self?.refreshingTrayExtras = false
+            if self?.trayExtras.isEmpty == true, !extras.isEmpty {
+                let systemCount = extras.filter { $0.bundleID.lowercased().hasPrefix("com.apple.") }.count
+                ShellLogger.log("Taskbar status items ready (system=\(systemCount), apps=\(extras.count - systemCount))")
+            }
+            self?.trayExtras = extras
+        }
+    }
+
+    public func activateTrayExtra(_ extra: TrayExtraItem) {
+        Task { [weak self] in
+            if !(await AccessibilityBridge.activateTrayExtra(extra)) {
+                self?.refreshTrayExtras(force: true)
+            }
         }
     }
 
     public func refreshInstalledApps() {
+        guard !refreshingCatalog else { return }
+        refreshingCatalog = true
+        Task { [weak self] in
+            let apps = await Task.detached(priority: .utility) { Self.readInstalledApps() }.value
+            self?.installedApps = apps
+            self?.refreshingCatalog = false
+        }
+    }
+
+    private nonisolated static func readInstalledApps() -> [InstalledAppEntry] {
         var apps = AppCatalog.scanInstalledApps()
         let snipID = "com.hackedple.win11shell.snippingtool"
         if !apps.contains(where: { $0.bundleID == snipID }) {
@@ -107,10 +139,22 @@ public final class RunningAppsModel {
             ))
             apps = AppCatalog.filterApps(apps, query: "", hideFinder: true)
         }
-        installedApps = apps
+        return apps
     }
 
     public func refreshRecentFiles() {
+        // Start requests recents when opened. A folder access dialog or a slow
+        // volume must never stall window controls or the mouse event tap.
+        guard !refreshingRecentFiles else { return }
+        refreshingRecentFiles = true
+        Task { [weak self] in
+            let items = await Task.detached(priority: .utility) { Self.readRecentFiles() }.value
+            self?.recentFiles = items
+            self?.refreshingRecentFiles = false
+        }
+    }
+
+    private nonisolated static func readRecentFiles() -> [RecentFileItem] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let dirs = [
@@ -140,7 +184,7 @@ public final class RunningAppsModel {
                 }
             }
         }
-        recentFiles = Array(collected.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(8))
+        return Array(collected.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(8))
     }
 
     public func refreshTaskbarItems() {

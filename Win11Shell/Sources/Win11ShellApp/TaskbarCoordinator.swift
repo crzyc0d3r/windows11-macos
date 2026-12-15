@@ -1,4 +1,5 @@
 import AppKit
+@preconcurrency import ScreenCaptureKit
 import SwiftUI
 import Win11ShellCore
 
@@ -14,7 +15,9 @@ public final class TaskbarCoordinator {
     private let showDesktop: ShowDesktopController
 
     private var panels: [CGDirectDisplayID: NonActivatingFloatingPanel] = [:]
-    private var notchBezelPanels: [CGDirectDisplayID: NonActivatingFloatingPanel] = [:]
+    private var menuBarCovers: [CGDirectDisplayID: MenuBarCover] = [:]
+    private var screenFramesAX: [CGRect] = []
+    private let pointerGuard = MenuBarPointerGuard()
     private var autoHideTimer: Timer?
     private var isAutoHidden = false
 
@@ -52,6 +55,13 @@ public final class TaskbarCoordinator {
                 self?.rebuildPanels()
             }
         }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateVisibility(refreshWallpaper: true)
+            }
+        }
     }
 
     public func rebuildPanels() {
@@ -60,38 +70,11 @@ public final class TaskbarCoordinator {
         }
         panels.removeAll()
 
-        for (_, bezel) in notchBezelPanels {
-            bezel.orderOut(nil)
-        }
-        notchBezelPanels.removeAll()
-
         let height = CGFloat(model.config.taskbarHeight)
         for screen in NSScreen.screens {
             guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
                 continue
             }
-            if let bezelFrame = WindowChromeGeometry.notchBezelFrameCocoa(
-                screenFrameCocoa: screen.frame,
-                safeAreaTopInset: screen.safeAreaInsets.top
-            ) {
-                let bezel = NonActivatingFloatingPanel(
-                    contentRect: bezelFrame,
-                    styleMask: [.borderless, .nonactivatingPanel],
-                    backing: .buffered,
-                    defer: false
-                )
-                bezel.allowsNotchAreaPlacement = true
-                bezel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-                bezel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-                bezel.backgroundColor = .black
-                bezel.isOpaque = true
-                bezel.hasShadow = false
-                bezel.ignoresMouseEvents = false
-                bezel.setFrame(bezelFrame, display: true)
-                bezel.orderFrontRegardless()
-                notchBezelPanels[displayID] = bezel
-            }
-
             let frame = NSRect(x: screen.frame.minX, y: screen.frame.minY, width: screen.frame.width, height: height)
             let p = NonActivatingFloatingPanel(
                 contentRect: frame,
@@ -106,19 +89,24 @@ public final class TaskbarCoordinator {
             p.hasShadow = true
 
             p.contentView = NSHostingView(rootView: TaskbarView(
+                width: screen.frame.width,
                 model: model,
                 system: system,
                 onStartClick: { [weak self] in
                     self?.quickSettings.dismiss()
                     self?.calendarFlyout.dismiss()
                     self?.auxFlyouts.dismiss()
-                    self?.startMenu.toggle(focusSearch: false, on: screen)
+                    self?.startMenu.toggle(on: screen)
                 },
                 onWidgetsClick: { [weak self] in
                     self?.startMenu.dismiss()
                     self?.quickSettings.dismiss()
                     self?.calendarFlyout.dismiss()
                     self?.auxFlyouts.show(mode: .widgets, on: screen)
+                },
+                onStatusItemClick: { [weak self] extra in
+                    self?.dismissAllFlyouts()
+                    self?.model.activateTrayExtra(extra)
                 },
                 onTrayOverflowClick: { [weak self] in
                     self?.startMenu.dismiss()
@@ -160,7 +148,22 @@ public final class TaskbarCoordinator {
             p.orderFrontRegardless()
             panels[displayID] = p
         }
+        // Screen changes can move a menu between displays.
+        updateVisibility(refreshWallpaper: true)
+        for id in Array(menuBarCovers.keys) where panels[id] == nil {
+            menuBarCovers.removeValue(forKey: id)?.hide()
+        }
         ShellLogger.log("Taskbar panels created: \(panels.count) screen(s), height=\(Int(height))pt, level=statusBar")
+    }
+
+    // Fullscreen apps keep every pixel of their content, with the same edge guard.
+    func guardedMouseLocation(_ point: CGPoint, draggingWindow: Bool) -> CGPoint? {
+        guard system.topMenuBarHidden, model.config.showWindowChromeBar else { return nil }
+        // Do not paint anything in response to a pointer event. The menu
+        // normally stays hidden and the compositor owns the desktop edge.
+        return MenuBarEdgeGuard.guardedLocation(
+            for: point, screenFramesAX: screenFramesAX, draggingWindow: draggingWindow
+        )
     }
 
     private func dismissAllFlyouts() {
@@ -171,27 +174,28 @@ public final class TaskbarCoordinator {
     }
 
     private func startAutoHideAndFullscreenLoop() {
-        autoHideTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.updateVisibility()
-            }
+        let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateVisibility() }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        autoHideTimer = timer
     }
 
-    private func updateVisibility() {
-        guard !model.isUserInteractingWithWindow else { return }
-
+    private func updateVisibility(refreshWallpaper: Bool = false) {
         let mouse = NSEvent.mouseLocation
         let height = CGFloat(model.config.taskbarHeight)
         let primaryH = AccessibilityBridge.primaryScreenHeight()
-        let frontCocoaFrames: [CGRect]
-        if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
-            frontCocoaFrames = AccessibilityBridge.onScreenNormalWindows()
-                .filter { $0.pid == frontPID }
-                .map { WindowChromeGeometry.axRectToCocoa($0.axBounds, primaryScreenHeight: primaryH) }
-        } else {
-            frontCocoaFrames = []
+        var menuFrames: [(frame: CGRect, layer: Int)] = []
+        let windowFrames = AccessibilityBridge.onScreenNormalWindows(onMenuFrame: {
+            menuFrames.append(($0, $1))
+        }).map {
+            WindowChromeGeometry.axRectToCocoa($0.axBounds, primaryScreenHeight: primaryH)
         }
+        screenFramesAX = NSScreen.screens.map {
+            WindowChromeGeometry.cocoaRectToAX($0.frame, primaryScreenHeight: primaryH)
+        }
+        let protectEdge = system.topMenuBarHidden && model.config.showWindowChromeBar
+        pointerGuard.update(protectEdge && system.hasAccessibilityPermission ? screenFramesAX : [])
 
         for screen in NSScreen.screens {
             guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
@@ -201,31 +205,43 @@ public final class TaskbarCoordinator {
             }
 
             // Hide when frontmost window on this screen is in native macOS fullscreen
-            let frontIsFullScreen = frontCocoaFrames.contains { rect in
-                abs(rect.minX - screen.frame.minX) <= 4
-                    && abs(rect.minY - screen.frame.minY) <= 4
-                    && abs(rect.width - screen.frame.width) <= 4
-                    && abs(rect.height - screen.frame.height) <= 4
-            }
-            if frontIsFullScreen {
+            if let front = windowFrames.first(where: { $0.intersects(screen.frame) }),
+               WindowChromeGeometry.isFullscreenWindow(front, on: screen.frame) {
                 panel.orderOut(nil)
-                notchBezelPanels[displayID]?.orderOut(nil)
+                menuBarCovers[displayID]?.hide()
                 continue
             }
 
-            if let bezel = notchBezelPanels[displayID],
-               let bezelFrame = WindowChromeGeometry.notchBezelFrameCocoa(
-                screenFrameCocoa: screen.frame,
-                safeAreaTopInset: screen.safeAreaInsets.top
-               ) {
-                if bezel.frame != bezelFrame {
-                    bezel.setFrame(bezelFrame, display: true)
-                }
-                if !bezel.isVisible {
-                    bezel.orderFrontRegardless()
-                }
+            if protectEdge,
+               let frame = MenuBarEdgeGuard.coverFrame(
+                screenFrameCocoa: screen.frame, safeAreaTopInset: screen.safeAreaInsets.top,
+                barHeight: CGFloat(model.config.windowBarHeight)
+               ), screen.safeAreaInsets.top > 1 || MenuBarEdgeGuard.canCoverDesktop(frame, windows: windowFrames) {
+                let cover = menuBarCovers[displayID] ?? MenuBarCover(frame: frame)
+                menuBarCovers[displayID] = cover
+                let band = WindowChromeGeometry.cocoaRectToAX(frame, primaryScreenHeight: primaryH)
+                let edgeContact = MenuBarEdgeGuard.isNearExposedEdge(
+                    point: CGPoint(x: mouse.x, y: primaryH - mouse.y),
+                    band: band, screens: screenFramesAX
+                )
+                cover.update(
+                    displayID: displayID, screen: screen, frame: frame, bandAX: band,
+                    menuVisible: MenuBarEdgeGuard.containsNativeMenu(
+                        in: band, surfacesAX: menuFrames, statusLayer: NSWindow.Level.statusBar.rawValue
+                    ),
+                    edgeContact: edgeContact,
+                    menuBackdrop: menuFrames.contains { surface in
+                        surface.layer == NSWindow.Level.mainMenu.rawValue &&
+                            surface.frame.intersection(band).height > 2
+                    },
+                    refreshWallpaper: refreshWallpaper,
+                    canCapture: system.hasScreenRecordingPermission
+                )
+            } else {
+                menuBarCovers[displayID]?.hide()
             }
 
+            guard !model.isUserInteractingWithWindow else { continue }
             if model.config.taskbarAutoHide {
                 let nearBottom = screen.frame.contains(CGPoint(x: mouse.x, y: screen.frame.minY + 1))
                     && mouse.y <= screen.frame.minY + (isAutoHidden ? 4 : height + 8)
@@ -254,11 +270,152 @@ public final class TaskbarCoordinator {
     }
 }
 
+/// Above the native menu and status items, below the shell's window controls.
+@MainActor
+private final class MenuBarCover {
+    private let panel: NonActivatingFloatingPanel
+    private let imageView = NSImageView()
+    private var bandAX: CGRect?
+    private var wallpaperURL: URL?
+    private var refresh: Task<Void, Never>?
+    private var nextWallpaperCheck: TimeInterval = 0
+    private var captureEnabled = false
+    private var matchesDesktop = false
+    private var didVerifyDesktop = false
+
+    init(frame: CGRect) {
+        panel = NonActivatingFloatingPanel(
+            contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered, defer: false
+        )
+        panel.allowsNotchAreaPlacement = true
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        panel.animationBehavior = .none
+        panel.backgroundColor = .black
+        panel.isOpaque = true
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = false
+        imageView.imageScaling = .scaleAxesIndependently
+        panel.contentView = imageView
+    }
+
+    func hide() {
+        bandAX = nil
+        refresh?.cancel()
+        refresh = nil
+        if panel.isVisible { panel.orderOut(nil) }
+    }
+
+    func update(
+        displayID: CGDirectDisplayID, screen: NSScreen, frame: CGRect, bandAX: CGRect,
+        menuVisible: Bool, edgeContact: Bool, menuBackdrop: Bool, refreshWallpaper: Bool, canCapture: Bool
+    ) {
+        let changed = self.bandAX != bandAX || panel.frame != frame
+        self.bandAX = bandAX
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+
+        let notched = screen.safeAreaInsets.top > 1
+        let enabled = !notched && canCapture
+        let now = ProcessInfo.processInfo.systemUptime
+        if changed || refreshWallpaper || enabled != captureEnabled || now >= nextWallpaperCheck {
+            nextWallpaperCheck = now + 10
+            let url = enabled ? NSWorkspace.shared.desktopImageURL(for: screen) : nil
+            if changed || refreshWallpaper || enabled != captureEnabled || url != wallpaperURL ||
+                imageView.image == nil || (!matchesDesktop && enabled && !menuVisible && !menuBackdrop) {
+                refresh?.cancel()
+                captureEnabled = enabled
+                if changed || refreshWallpaper || url != wallpaperURL || !enabled {
+                    imageView.image = nil
+                    matchesDesktop = false
+                }
+                wallpaperURL = url
+                if enabled {
+                    refresh = Task { [weak self] in
+                        let exact = await Self.unobstructedDesktop(in: bandAX)
+                        var image = exact
+                        if image == nil && !Task.isCancelled {
+                            image = await Self.desktopStrip(displayID: displayID, bandAX: bandAX)
+                        }
+                        guard !Task.isCancelled, let self else { return }
+                        guard let image else {
+                            self.nextWallpaperCheck = ProcessInfo.processInfo.systemUptime + 0.5
+                            return
+                        }
+                        self.matchesDesktop = exact != nil
+                        self.imageView.image = NSImage(cgImage: image, size: frame.size)
+                        if self.matchesDesktop && !self.didVerifyDesktop {
+                            self.didVerifyDesktop = true
+                            ShellLogger.log("Verified unobstructed top edge for display \(displayID) at \(image.width)x\(image.height)")
+                        }
+                    }
+                }
+            }
+        }
+
+        // During a reveal animation the full-width menu backdrop can be
+        // the only visible layer. Never show an unshaded strip on hover.
+        let needed = notched || menuVisible || (matchesDesktop && (edgeContact || menuBackdrop))
+        if needed && !panel.isVisible { panel.orderFrontRegardless() }
+        if !needed && panel.isVisible { panel.orderOut(nil) }
+    }
+
+    /// Capture the actual composited pixels, including the wallpaper's top
+    /// gradient. Reject any menu, dimmer, app or panel before AND after capture.
+    private static func unobstructedDesktop(in band: CGRect) async -> CGImage? {
+        func clear() -> Bool {
+            guard let rows = CGWindowListCopyWindowInfo(
+                [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+            ) as? [[String: Any]] else { return false }
+            return !rows.contains { row in
+                guard let alpha = row[kCGWindowAlpha as String] as? Double, alpha > 0,
+                      let layer = row[kCGWindowLayer as String] as? Int,
+                      layer >= 0, layer < Int(CGWindowLevelForKey(.cursorWindow)),
+                      let bounds = row[kCGWindowBounds as String] as? [String: Any],
+                      let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary)
+                else { return false }
+                return frame.intersection(band).height > 0
+            }
+        }
+        guard #available(macOS 26, *), clear() else { return nil }
+        let config = SCScreenshotConfiguration()
+        config.showsCursor = false
+        config.displayIntent = .local
+        config.dynamicRange = .sdr
+        guard let image = try? await SCScreenshotManager.captureScreenshot(rect: band, configuration: config).sdrImage,
+              !Task.isCancelled, clear() else { return nil }
+        return image
+    }
+
+    /// Fallback used only to cover a detected native menu. Excluding every
+    /// menu layer prevents caching the revealed menu as wallpaper.
+    private static func desktopStrip(displayID: CGDirectDisplayID, bandAX: CGRect) async -> CGImage? {
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
+              !Task.isCancelled,
+              let display = content.displays.first(where: { $0.displayID == displayID }),
+              display.frame.contains(bandAX) else { return nil }
+        let filter = SCContentFilter(display: display, excludingWindows: content.windows)
+        filter.includeMenuBar = false
+        let config = SCStreamConfiguration()
+        config.showsCursor = false
+        config.sourceRect = bandAX.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+        let scale = CGFloat(filter.pointPixelScale)
+        config.width = Int((bandAX.width * scale).rounded())
+        config.height = Int((bandAX.height * scale).rounded())
+        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
+              !Task.isCancelled else { return nil }
+        return image
+    }
+}
+
 private struct TaskbarView: View {
+    private static let spotlightURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Spotlight")
+    let width: CGFloat
     let model: RunningAppsModel
     let system: SystemControlsBridge
     let onStartClick: () -> Void
     let onWidgetsClick: () -> Void
+    let onStatusItemClick: (TrayExtraItem) -> Void
     let onTrayOverflowClick: () -> Void
     let onQuickSettingsClick: () -> Void
     let onClockClick: () -> Void
@@ -268,7 +425,17 @@ private struct TaskbarView: View {
     let onAppClicked: (TaskbarAppItem, Bool) -> Void
 
     var body: some View {
-        ZStack {
+        let permissionsMissing = !system.hasAccessibilityPermission || !system.hasInputMonitoringPermission
+        let spotlight = model.trayExtras.first { $0.systemSymbol == "magnifyingglass" }
+        let inline = model.trayExtras.filter(\.showsInline)
+        let layout = TaskbarLayout(
+            width: width, alignment: model.config.taskbarAlignment,
+            appCount: model.taskbarItems.count, extraCount: inline.count,
+            showsWidgets: model.config.showWidgetsButton, showsPermissionWarning: permissionsMissing,
+            showsSpotlightShortcut: spotlight != nil || Self.spotlightURL != nil
+        )
+        let extras = inline.suffix(layout.visibleExtras)
+        ZStack(alignment: .leading) {
             AcrylicBackground(material: .hudWindow)
                 .overlay(
                     Rectangle()
@@ -278,21 +445,15 @@ private struct TaskbarView: View {
                 )
 
             HStack(spacing: 6) {
-                // Left zone (Widgets chip or Left-aligned Dock)
-                if model.config.taskbarAlignment == .left {
-                    centerCluster
-                    Spacer()
-                } else {
-                    if model.config.showWidgetsButton {
-                        WidgetsChipButton(system: system, action: onWidgetsClick)
-                            .padding(.leading, 8)
-                    }
-                    Spacer()
+                if model.config.taskbarAlignment == .center && model.config.showWidgetsButton {
+                    WidgetsChipButton(system: system, action: onWidgetsClick)
+                        .padding(.leading, 8)
                 }
+                Spacer(minLength: 0)
 
                 // Right System Tray + Clock + Show Desktop Sliver
                 HStack(spacing: 4) {
-                    if !system.hasAccessibilityPermission || !system.hasInputMonitoringPermission {
+                    if permissionsMissing {
                         Button(action: onQuickSettingsClick) {
                             HStack(spacing: 4) {
                                 Image(systemName: "exclamationmark.triangle.fill")
@@ -310,7 +471,27 @@ private struct TaskbarView: View {
                     }
 
                     TaskbarTrayButton(symbol: "chevron.up", action: onTrayOverflowClick)
-                        .help("Show hidden icons")
+                        .help("Show all status items")
+
+                    if layout.visibleExtras > 0 {
+                        HStack(spacing: 0) {
+                            ForEach(extras) { item in
+                                TrayExtraButton(item: item) { onStatusItemClick(item) }
+                            }
+                        }
+                    }
+
+                    if spotlight != nil || Self.spotlightURL != nil {
+                        TaskbarTrayButton(symbol: "magnifyingglass") {
+                            if let spotlight {
+                                onStatusItemClick(spotlight)
+                            } else if let url = Self.spotlightURL {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .help("Spotlight Search")
+                        .accessibilityLabel("Spotlight Search")
+                    }
 
                     Button(action: onQuickSettingsClick) {
                         HStack(spacing: 7) {
@@ -338,11 +519,18 @@ private struct TaskbarView: View {
                 .padding(.trailing, 2)
             }
 
-            if model.config.taskbarAlignment == .center {
-                centerCluster
+            Group {
+                if layout.scrollApps {
+                    ScrollView(.horizontal, showsIndicators: false) { centerCluster }
+                        .frame(height: 38)
+                } else {
+                    centerCluster
+                }
             }
+            .frame(width: layout.appWidth, alignment: .leading)
+            .padding(.leading, layout.appOrigin)
         }
-        .frame(height: CGFloat(model.config.taskbarHeight))
+        .frame(width: width, height: CGFloat(model.config.taskbarHeight))
         .contextMenu {
             Button("Taskbar settings", action: onTaskbarSettingsClick)
             Button("Task Manager") {
@@ -520,6 +708,41 @@ private struct WidgetsChipButton: View {
             .background(RoundedRectangle(cornerRadius: 6).fill(hovered ? Color.primary.opacity(0.10) : .clear))
         }
         .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+    }
+}
+
+struct TrayExtraIcon: View {
+    let item: TrayExtraItem
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let symbol = item.systemSymbol {
+                Image(systemName: symbol).resizable().scaledToFit().padding(1)
+            } else if let icon = item.icon {
+                Image(nsImage: icon).resizable().scaledToFit()
+            }
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+private struct TrayExtraButton: View {
+    let item: TrayExtraItem
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            TrayExtraIcon(item: item, size: 17)
+                .frame(width: TaskbarLayout.statusItemWidth, height: 34)
+                .background(RoundedRectangle(cornerRadius: 5).fill(hovered ? Color.primary.opacity(0.12) : .clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(item.label)
+        .help(item.label)
         .onHover { hovered = $0 }
     }
 }

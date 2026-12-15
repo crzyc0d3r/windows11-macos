@@ -88,7 +88,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>NSMicrophoneUsageDescription</key>
     <string>Win11 Shell uses the microphone when microphone audio is enabled in Snipping Tool screen recordings.</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Win11 Shell uses Screen Recording for live taskbar hover window thumbnails, Alt+Tab previews, and Snipping Tool screenshots and screen recordings.</string>
+    <string>Win11 Shell samples small areas of the desktop and title bars to match their appearance. It also uses screen capture for window previews and Snipping Tool screenshots and recordings.</string>
 </dict>
 </plist>
 EOF

@@ -106,10 +106,8 @@ public struct HomeView: View {
             .padding(20)
         }
         .background(theme.palette.contentCanvas)
-        .overlay {
-            RightClickHandlerOverlay {
-                store.showContextMenu(for: .background(.home))
-            }
+        .onCanvasRightClick {
+            store.showContextMenu(for: .background(.home))
         }
     }
 

@@ -28,42 +28,11 @@ public struct MirroredMenuItem: @unchecked Sendable {
     public let children: [MirroredMenuItem]
 }
 
-public struct TrayExtraItem: @unchecked Sendable, Identifiable {
-    public var id: String { "\(pid)-\(index)-\(title)" }
-    public let pid: pid_t
-    public let index: Int
-    public let appName: String
-    public let bundleID: String
-    public let title: String
-    public let icon: NSImage?
-    public let element: AXUIElement
-}
-
 public struct OnScreenWindowSnapshot: Sendable {
     public let windowID: CGWindowID
     public let pid: pid_t
     public let ownerName: String
     public let axBounds: CGRect
-}
-
-/// Vertical color bands and corner tint sampled from a window's native titlebar area.
-public struct SampledTitlebarStyle: @unchecked Sendable {
-    public let topColor: NSColor
-    public let midColor: NSColor
-    public let bottomColor: NSColor
-    public let cornerColor: NSColor
-
-    public init(
-        topColor: NSColor,
-        midColor: NSColor,
-        bottomColor: NSColor,
-        cornerColor: NSColor
-    ) {
-        self.topColor = topColor
-        self.midColor = midColor
-        self.bottomColor = bottomColor
-        self.cornerColor = cornerColor
-    }
 }
 
 @MainActor
@@ -108,7 +77,7 @@ public enum AccessibilityBridge {
         var focusedRef: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRef)
         guard err == .success, let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
-            return standardWindows(for: pid).first
+            return standardWindows(for: pid).first { !$0.isMinimized }
         }
         let winEl = focusedRef as! AXUIElement
         return windowInfo(for: winEl, pid: pid)
@@ -241,16 +210,34 @@ public enum AccessibilityBridge {
         }
     }
 
-    /// Applies `axFrame` in a single Position -> Size pass with a short timeout for interactive resizing.
-    public static func setFrameFast(_ element: AXUIElement, axFrame: CGRect, timeout: Float = 0.08) {
-        AXUIElementSetMessagingTimeout(element, timeout)
-        var pos = axFrame.origin
-        var size = axFrame.size
-        if let posVal = AXValueCreate(.cgPoint, &pos) {
-            AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, posVal)
-        }
-        if let sizeVal = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sizeVal)
+    /// Apply size once. Some apps round the request or enforce an unpublished minimum.
+    static func applyWindowChange(
+        _ win: AXWindowInfo, to frame: CGRect, resizeEdge: WindowChromeGeometry.WindowResizeEdge? = nil
+    ) {
+        for change in WindowChromeGeometry.frameChanges(from: win.axFrame, to: frame, resizeEdge: resizeEdge) {
+            switch change {
+            case .position:
+                setPosition(win.element, origin: frame.origin)
+            case .size:
+                var size = frame.size
+                if let value = AXValueCreate(.cgSize, &size) {
+                    AXUIElementSetMessagingTimeout(win.element, 0.25)
+                    AXUIElementSetAttributeValue(win.element, kAXSizeAttribute as CFString, value)
+                }
+                guard let resizeEdge, win.axFrame.origin != frame.origin,
+                      let accepted = rectAttribute(win.element), !accepted.isEmpty,
+                      accepted.width.isFinite, accepted.height.isFinite else { continue }
+
+                // When shrinking, this replaces the pending position write.
+                // When growing, only correct an anchor that actually shifted.
+                let origin = WindowChromeGeometry.anchoredResizeOrigin(
+                    from: win.axFrame, acceptedSize: accepted.size, edge: resizeEdge
+                )
+                if abs(accepted.minX - origin.x) >= 0.5 || abs(accepted.minY - origin.y) >= 0.5 {
+                    setPosition(win.element, origin: origin)
+                }
+                return
+            }
         }
     }
 
@@ -279,9 +266,18 @@ public enum AccessibilityBridge {
         return AXUIElementPerformAction(closeEl, kAXPressAction as CFString) == .success
     }
 
-    public static func performPress(_ element: AXUIElement) {
+    @discardableResult
+    public static func performPress(_ element: AXUIElement) -> Bool {
         AXUIElementSetMessagingTimeout(element, 0.25)
-        AXUIElementPerformAction(element, kAXPressAction as CFString)
+        return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+    }
+
+    /// A failed AX query must never be interpreted as the user closing the last window.
+    static func hasNoWindows(pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        var count = 0
+        return AXUIElementGetAttributeValueCount(app, kAXWindowsAttribute as CFString, &count) == .success && count == 0
     }
 
     // MARK: - Live Menu Bar Mirroring
@@ -389,54 +385,11 @@ public enum AccessibilityBridge {
         return menu
     }
 
-    // MARK: - Third-Party Top-Right Menu Bar Extras Mirroring
-
-    public static func readTrayExtras(excludingBundleIDs: Set<String>) -> [TrayExtraItem] {
-        var extras: [TrayExtraItem] = []
-        for app in NSWorkspace.shared.runningApplications {
-            guard let bundleID = app.bundleIdentifier,
-                  !excludingBundleIDs.contains(bundleID),
-                  !bundleID.hasPrefix("com.apple.controlcenter"),
-                  bundleID != "com.apple.Spotlight",
-                  bundleID != "com.apple.systemuiserver"
-            else {
-                continue
-            }
-
-            let appEl = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetMessagingTimeout(appEl, 0.15)
-            var extrasRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(appEl, kAXExtrasMenuBarAttribute as CFString, &extrasRef) == .success,
-                  let extrasRef,
-                  CFGetTypeID(extrasRef) == AXUIElementGetTypeID()
-            else {
-                continue
-            }
-
-            let barEl = extrasRef as! AXUIElement
-            let children = childElements(of: barEl)
-            for (idx, child) in children.enumerated() {
-                let title = stringAttribute(child, kAXTitleAttribute)
-                    ?? stringAttribute(child, kAXDescriptionAttribute)
-                    ?? app.localizedName
-                    ?? bundleID
-                extras.append(TrayExtraItem(
-                    pid: app.processIdentifier,
-                    index: idx,
-                    appName: app.localizedName ?? bundleID,
-                    bundleID: bundleID,
-                    title: title,
-                    icon: app.icon,
-                    element: child
-                ))
-            }
-        }
-        return extras
-    }
-
     // MARK: - Fast WindowServer Bounds & Z-Order Inspection
 
-    public static func onScreenNormalWindows() -> [OnScreenWindowSnapshot] {
+    public static func onScreenNormalWindows(
+        onMenuFrame: ((CGRect, Int) -> Void)? = nil
+    ) -> [OnScreenWindowSnapshot] {
         guard let list = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
@@ -447,17 +400,20 @@ public enum AccessibilityBridge {
         var results: [OnScreenWindowSnapshot] = []
         results.reserveCapacity(list.count)
         for entry in list {
-            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0,
+            guard let layer = entry[kCGWindowLayer as String] as? Int,
+                  layer == 0 || (onMenuFrame != nil && (layer == NSWindow.Level.mainMenu.rawValue
+                      || layer == NSWindow.Level.statusBar.rawValue)),
                   let alpha = entry[kCGWindowAlpha as String] as? Double, alpha > 0.05,
                   let widNum = entry[kCGWindowNumber as String] as? UInt32,
                   let pidNum = entry[kCGWindowOwnerPID as String] as? Int32,
                   let boundsDict = entry[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-                  rect.width >= 200,
-                  rect.height >= 100
-            else {
+                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
+            else { continue }
+            if layer != 0 {
+                if pidNum != getpid() { onMenuFrame?(rect, layer) }
                 continue
             }
+            guard rect.width >= 200, rect.height >= 100 else { continue }
             let owner = (entry[kCGWindowOwnerName as String] as? String) ?? ""
             results.append(OnScreenWindowSnapshot(
                 windowID: CGWindowID(widNum),
@@ -551,313 +507,82 @@ public enum AccessibilityBridge {
     // MARK: - Traffic Light Inspection & Titlebar Color Sampling
 
     public static func trafficLightUnionAXRect(for windowElement: AXUIElement) -> CGRect? {
-        AXUIElementSetMessagingTimeout(windowElement, 0.15)
-        let attrs = [
-            kAXCloseButtonAttribute as String,
-            kAXMinimizeButtonAttribute as String,
-            "AXFullScreenButton",
-            kAXZoomButtonAttribute as String
-        ]
-
-        var unionRect = CGRect.null
-        for attr in attrs {
-            var ref: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(windowElement, attr as CFString, &ref) == .success,
-                  let ref,
-                  CFGetTypeID(ref) == AXUIElementGetTypeID()
-            else {
-                continue
-            }
-            let btnEl = ref as! AXUIElement
-            AXUIElementSetMessagingTimeout(btnEl, 0.1)
-            if let r = rectAttribute(btnEl), r.width >= 6, r.height >= 6 {
-                unionRect = unionRect.isNull ? r : unionRect.union(r)
-            }
-        }
-
-        guard !unionRect.isNull,
-              unionRect.width >= 32,
-              unionRect.width <= 110,
-              unionRect.height >= 10,
-              unionRect.height <= 36
-        else {
-            return nil
-        }
-
-        return unionRect.insetBy(dx: -4, dy: -3)
+        windowChrome(for: windowElement)?.mask?.frameAX
     }
 
     /// Computes and validates the traffic-light mask rect in the window element's own AX coordinate space.
     public static func trafficLightRelativeRect(for windowElement: AXUIElement) -> CGRect? {
-        guard let winAX = rectAttribute(windowElement),
-              let unionAX = trafficLightUnionAXRect(for: windowElement)
-        else {
-            return nil
-        }
-        let rel = CGRect(
-            x: unionAX.minX - winAX.minX,
-            y: unionAX.minY - winAX.minY,
-            width: unionAX.width,
-            height: unionAX.height
-        )
-        guard WindowChromeGeometry.isValidTrafficLightRelativeRect(rel, forWindowSize: winAX.size) else {
-            return nil
-        }
-        return rel
+        windowChrome(for: windowElement)?.mask?.relativeRect
     }
 
-    public static func sampleTitlebarStyle(
-        windowID: CGWindowID,
-        windowAXFrame: CGRect,
-        buttonUnionAXRect: CGRect
-    ) async -> SampledTitlebarStyle? {
-        if hasScreenRecordingPermission() && screenCaptureCooldownUntil > 0 {
-            screenCaptureCooldownUntil = 0
-        }
+    static func sampleTitlebarStyle(
+        windowID: CGWindowID, windowAXFrame: CGRect, mask: CGRect
+    ) async -> TitlebarSurface? {
+        guard windowID != 0, hasScreenRecordingPermission(),
+              let patch = TitlebarSurface.sampleRect(window: windowAXFrame, mask: mask),
+              let above = CGWindowListCopyWindowInfo(
+                  [.optionOnScreenAboveWindow, .excludeDesktopElements], windowID
+              ) as? [[String: Any]] else { return nil }
 
-        guard windowID != 0,
-              windowAXFrame.width > 40,
-              windowAXFrame.height > 40,
-              ProcessInfo.processInfo.systemUptime >= screenCaptureCooldownUntil
-        else {
-            return nil
+        // Never substitute a standalone window render for the glass visible on
+        // the desktop. Only read exposed portions of the ring around our panel.
+        let blocked = above.compactMap { item -> CGRect? in
+            guard item[kCGWindowOwnerPID as String] as? pid_t != getpid(),
+                  let alpha = item[kCGWindowAlpha as String] as? Double, alpha > 0.05,
+                  let bounds = item[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.intersects(patch) else { return nil }
+            return rect
         }
-
+        guard !blocked.contains(where: { $0.contains(patch) }) else { return nil }
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-            guard let scWindow = content.windows.first(where: { $0.windowID == windowID }) else {
-                return nil
+            let image: CGImage
+            // A software dimmer sits above the toolbar and its matched patch.
+            // Exclude it from the sample so the tint is applied exactly once.
+            let dimmers = DisplayDimmingController.activeWindowIDs(intersectingAX: patch)
+            if #available(macOS 26, *), dimmers.isEmpty {
+                let config = SCScreenshotConfiguration()
+                config.showsCursor = false
+                config.displayIntent = .local
+                config.dynamicRange = .sdr
+                let result = try await SCScreenshotManager.captureScreenshot(rect: patch, configuration: config)
+                guard let sdr = result.sdrImage else { return nil }
+                image = sdr
+            } else if #available(macOS 15.2, *), dimmers.isEmpty {
+                image = try await SCScreenshotManager.captureImage(in: patch)
+            } else {
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                guard let display = content.displays.first(where: { $0.frame.contains(patch) }) else { return nil }
+                let filter = SCContentFilter(
+                    display: display, excludingWindows: content.windows.filter { dimmers.contains($0.windowID) }
+                )
+                let config = SCStreamConfiguration()
+                config.sourceRect = patch.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+                let scale = CGFloat(filter.pointPixelScale)
+                config.width = Int((patch.width * scale).rounded())
+                config.height = Int((patch.height * scale).rounded())
+                config.showsCursor = false
+                image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
             }
-            let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-            let config = SCStreamConfiguration()
-            config.width = max(120, Int(windowAXFrame.width.rounded()))
-            config.height = max(80, Int(windowAXFrame.height.rounded()))
-            config.showsCursor = false
-
-            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            guard !Task.isCancelled, let bounds = liveWindowBounds(windowID: windowID),
+                  abs(bounds.minX - windowAXFrame.minX) < 1, abs(bounds.minY - windowAXFrame.minY) < 1,
+                  let surface = TitlebarSurface(image: image, sampleRect: patch, mask: mask, excluding: blocked)
+            else { return nil }
             if !screenCaptureLiveVerified {
                 screenCaptureLiveVerified = true
-                ShellLogger.log("ScreenCaptureKit live window snapshot verified (\(cgImage.width)x\(cgImage.height))")
+                ShellLogger.log("ScreenCaptureKit composited titlebar sample verified (\(image.width)x\(image.height))")
             }
-            didLogScreenCaptureError = false
-            guard let provider = cgImage.dataProvider,
-                  let data = provider.data,
-                  let ptr = CFDataGetBytePtr(data)
-            else {
-                return nil
-            }
-
-            let dataLength = CFDataGetLength(data)
-            let imgW = cgImage.width
-            let imgH = cgImage.height
-            let scaleX = CGFloat(imgW) / windowAXFrame.width
-            let scaleY = CGFloat(imgH) / windowAXFrame.height
-            let bytesPerPixel = max(4, cgImage.bitsPerPixel / 8)
-            let bytesPerRow = cgImage.bytesPerRow
-            let isLittleEndian = cgImage.bitmapInfo.contains(.byteOrder32Little)
-
-            func sampleRGB(atLocalPoint localPt: CGPoint) -> (r: CGFloat, g: CGFloat, b: CGFloat)? {
-                let px = max(0, min(imgW - 1, Int((localPt.x * scaleX).rounded())))
-                let py = max(0, min(imgH - 1, Int((localPt.y * scaleY).rounded())))
-                let offset = py * bytesPerRow + px * bytesPerPixel
-                guard offset + 3 < dataLength else { return nil }
-
-                let b0 = CGFloat(ptr[offset]) / 255.0
-                let b1 = CGFloat(ptr[offset + 1]) / 255.0
-                let b2 = CGFloat(ptr[offset + 2]) / 255.0
-
-                if isLittleEndian {
-                    return (r: b2, g: b1, b: b0)
-                } else {
-                    return (r: b0, g: b1, b: b2)
-                }
-            }
-
-            func median(_ values: [CGFloat]) -> CGFloat {
-                let sorted = values.sorted()
-                let mid = sorted.count / 2
-                if sorted.count % 2 == 1 {
-                    return sorted[mid]
-                }
-                return (sorted[mid - 1] + sorted[mid]) * 0.5
-            }
-
-            func medianColor(xs: [CGFloat], y: CGFloat) -> NSColor? {
-                var rs: [CGFloat] = []
-                var gs: [CGFloat] = []
-                var bs: [CGFloat] = []
-                rs.reserveCapacity(xs.count)
-                gs.reserveCapacity(xs.count)
-                bs.reserveCapacity(xs.count)
-
-                for x in xs {
-                    if let rgb = sampleRGB(atLocalPoint: CGPoint(x: x, y: y)) {
-                        rs.append(rgb.r)
-                        gs.append(rgb.g)
-                        bs.append(rgb.b)
-                    }
-                }
-                guard !rs.isEmpty else { return nil }
-                return NSColor(
-                    srgbRed: median(rs),
-                    green: median(gs),
-                    blue: median(bs),
-                    alpha: 1.0
-                )
-            }
-
-            let buttonRightLocal = buttonUnionAXRect.maxX - windowAXFrame.minX
-            let buttonTopLocal = buttonUnionAXRect.minY - windowAXFrame.minY
-            let buttonBottomLocal = buttonUnionAXRect.maxY - windowAXFrame.minY
-            let buttonMidYLocal = buttonUnionAXRect.midY - windowAXFrame.minY
-
-            let bandStartX = min(max(2, buttonRightLocal + 6), max(2, windowAXFrame.width - 12))
-            let bandEndX = max(bandStartX, min(windowAXFrame.width - 12, buttonRightLocal + 34))
-            let sampleCount = 7
-            let bandXs: [CGFloat] = (0..<sampleCount).map { idx in
-                let t = CGFloat(idx) / CGFloat(sampleCount - 1)
-                return bandStartX + (bandEndX - bandStartX) * t
-            }
-
-            let topY = min(windowAXFrame.height - 4, max(2, min(4, buttonTopLocal - 1)))
-            let midY = max(2, min(windowAXFrame.height - 4, buttonMidYLocal))
-            let bottomY = max(2, min(windowAXFrame.height - 4, buttonBottomLocal + 1))
-
-            let cornerX = max(2, min(windowAXFrame.width - 10, max(16, buttonRightLocal + 12)))
-            let cornerY = max(3, min(windowAXFrame.height - 4, buttonTopLocal))
-            let cornerXs = [
-                max(2, cornerX - 2),
-                cornerX,
-                min(windowAXFrame.width - 4, cornerX + 2)
-            ]
-
-            guard let topColor = medianColor(xs: bandXs, y: topY),
-                  let midColor = medianColor(xs: bandXs, y: midY),
-                  let bottomColor = medianColor(xs: bandXs, y: bottomY),
-                  let cornerColor = medianColor(xs: cornerXs, y: cornerY)
-            else {
-                return nil
-            }
-
-            return SampledTitlebarStyle(
-                topColor: topColor,
-                midColor: midColor,
-                bottomColor: bottomColor,
-                cornerColor: cornerColor
-            )
+            return surface
         } catch {
-            if !hasScreenRecordingPermission() {
-                screenCaptureCooldownUntil = ProcessInfo.processInfo.systemUptime + 4.0
-            }
             return nil
         }
-    }
-
-    public static func sampleTitlebarColor(
-        windowID: CGWindowID,
-        windowAXFrame: CGRect,
-        buttonUnionAXRect: CGRect
-    ) async -> NSColor? {
-        await sampleTitlebarStyle(
-            windowID: windowID,
-            windowAXFrame: windowAXFrame,
-            buttonUnionAXRect: buttonUnionAXRect
-        )?.midColor
     }
 
     // MARK: - Live Window Thumbnail & Snapshot (ScreenCaptureKit)
 
-    private static var cachedCaptureFilters: [CGWindowID: (filter: SCContentFilter, frame: CGRect, cachedAt: TimeInterval)] = [:]
     private static var screenCaptureCooldownUntil: TimeInterval = 0
     private static var didLogScreenCaptureError = false
     public static var screenCaptureLiveVerified: Bool = false
-
-    public static func invalidateCaptureFilter(for windowID: CGWindowID) {
-        cachedCaptureFilters.removeValue(forKey: windowID)
-    }
-
-    public static func captureWindowSnapshot(windowID: CGWindowID, windowAXFrame: CGRect) async -> NSImage? {
-        guard windowID != 0,
-              windowAXFrame.width >= 100,
-              windowAXFrame.height >= 100,
-              ProcessInfo.processInfo.systemUptime >= screenCaptureCooldownUntil
-        else {
-            return nil
-        }
-
-        let scale = min(2.0, NSScreen.main?.backingScaleFactor ?? 2.0)
-        let config = SCStreamConfiguration()
-        config.width = max(200, Int((windowAXFrame.width * scale).rounded()))
-        config.height = max(120, Int((windowAXFrame.height * scale).rounded()))
-        config.showsCursor = false
-        config.scalesToFit = true
-        config.captureResolution = .best
-
-        let now = ProcessInfo.processInfo.systemUptime
-        var usedCached = false
-        var filter: SCContentFilter?
-
-        if let cached = cachedCaptureFilters[windowID],
-           abs(cached.frame.width - windowAXFrame.width) < 2,
-           abs(cached.frame.height - windowAXFrame.height) < 2,
-           (now - cached.cachedAt) < 15.0 {
-            filter = cached.filter
-            usedCached = true
-        }
-
-        do {
-            if filter == nil {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                guard let scWindow = content.windows.first(where: { $0.windowID == windowID }) else {
-                    return nil
-                }
-                let created = SCContentFilter(desktopIndependentWindow: scWindow)
-                cachedCaptureFilters[windowID] = (created, windowAXFrame, ProcessInfo.processInfo.systemUptime)
-                filter = created
-            }
-
-            guard let activeFilter = filter else { return nil }
-            do {
-                let cgImage = try await SCScreenshotManager.captureImage(contentFilter: activeFilter, configuration: config)
-                if !screenCaptureLiveVerified {
-                    screenCaptureLiveVerified = true
-                    ShellLogger.log("ScreenCaptureKit live window snapshot verified (\(cgImage.width)x\(cgImage.height))")
-                }
-                didLogScreenCaptureError = false
-                return NSImage(cgImage: cgImage, size: windowAXFrame.size)
-            } catch {
-                if !usedCached {
-                    screenCaptureCooldownUntil = ProcessInfo.processInfo.systemUptime + 4.0
-                    if !didLogScreenCaptureError {
-                        didLogScreenCaptureError = true
-                        ShellLogger.log("ScreenCaptureKit snapshot error: \(error.localizedDescription)")
-                    }
-                    return nil
-                }
-                cachedCaptureFilters.removeValue(forKey: windowID)
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-                guard let scWindow = content.windows.first(where: { $0.windowID == windowID }) else {
-                    return nil
-                }
-                let freshFilter = SCContentFilter(desktopIndependentWindow: scWindow)
-                cachedCaptureFilters[windowID] = (freshFilter, windowAXFrame, ProcessInfo.processInfo.systemUptime)
-                let cgImage = try await SCScreenshotManager.captureImage(contentFilter: freshFilter, configuration: config)
-                if !screenCaptureLiveVerified {
-                    screenCaptureLiveVerified = true
-                    ShellLogger.log("ScreenCaptureKit live window snapshot verified (\(cgImage.width)x\(cgImage.height))")
-                }
-                didLogScreenCaptureError = false
-                return NSImage(cgImage: cgImage, size: windowAXFrame.size)
-            }
-        } catch {
-            screenCaptureCooldownUntil = ProcessInfo.processInfo.systemUptime + 4.0
-            if !didLogScreenCaptureError {
-                didLogScreenCaptureError = true
-                ShellLogger.log("ScreenCaptureKit snapshot error: \(error.localizedDescription)")
-            }
-            return nil
-        }
-    }
 
     public static func captureWindowThumbnail(windowID: CGWindowID) async -> NSImage? {
         guard windowID != 0,

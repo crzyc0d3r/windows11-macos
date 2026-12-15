@@ -140,10 +140,10 @@ enum Win11ShellMain {
             screenFrameCocoa: screen,
             visibleFrameCocoa: visible,
             primaryScreenHeight: 982,
-            barHeight: 28,
+            barHeight: CGFloat(Win11Config.default.windowBarHeight),
             taskbarHeight: 48
         )
-        guard leftSnap.width == 756, leftSnap.height == 868 else {
+        guard leftSnap.width == 756, leftSnap.height == 862 else {
             throw NSError(domain: "SmokeTest", code: 3, userInfo: [NSLocalizedDescriptionKey: "Snap geometry invalid"])
         }
 
@@ -280,6 +280,9 @@ final class ShellCoordinator {
         windowBar.onInteractionStateChanged = { [weak model] active in
             model?.isUserInteractingWithWindow = active
         }
+        windowBar.guardedMouseLocation = { [weak taskbar] point, draggingWindow in
+            taskbar?.guardedMouseLocation(point, draggingWindow: draggingWindow)
+        }
 
         finderSuppressor.start()
         activatePermissionGatedFeatures(initialRun: true)
@@ -392,16 +395,11 @@ final class ShellCoordinator {
 
     private func handleAction(_ action: ShellCommandAction) {
         switch action {
-        case .toggleStartMenu:
+        case .toggleStartMenu, .openStartSearch:
             quickSettings.dismiss()
             calendarFlyout.dismiss()
             auxFlyouts.dismiss()
-            startMenu.toggle(focusSearch: true)
-        case .openStartSearch:
-            quickSettings.dismiss()
-            calendarFlyout.dismiss()
-            auxFlyouts.dismiss()
-            startMenu.toggle(focusSearch: true)
+            startMenu.toggle()
         case .closeOrQuitFrontWindow:
             windowBar.closeOrQuitFrontWindow()
         case .openFileExplorer:

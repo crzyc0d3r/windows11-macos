@@ -27,6 +27,38 @@ struct ContractSmokeTests {
         #expect(searchLoc.displayTitle == "Search: roadmap")
         #expect(searchLoc.urlIfFolder == docs)
         #expect(searchLoc.iconKind == .search)
+        #expect(searchLoc.supportsFolderLayout)
+        #expect(loc.supportsFolderLayout)
+        #expect(ExplorerLocation.recycleBin.supportsFolderLayout)
+        for fixed in [ExplorerLocation.home, .gallery, .thisPC, .network] {
+            #expect(!fixed.supportsFolderLayout)
+        }
+    }
+
+    @MainActor
+    @Test("Going up follows the drive breadcrumbs and preserves history")
+    func parentOfDrive() {
+        let store = ExplorerStore.makeSnapshotPreviewStore()
+        let drive = URL(fileURLWithPath: "/Volumes/Studio", isDirectory: true)
+        store.volumes = [VolumeInfo(url: drive, name: "Studio", volumeKind: .externalDrive,
+                                    totalBytes: 200, freeBytes: 100)]
+        store.navigate(to: .folder(drive.appendingPathComponent("Photos", isDirectory: true)))
+        store.goUp()
+        #expect(store.activeTab.location == .folder(drive))
+        #expect(store.volume(atRoot: drive)?.volumeKind.iconKind == .externalDrive)
+        #expect(store.volume(atRoot: URL(fileURLWithPath: "/Volumes/Studio 2")) == nil)
+        #expect(store.upDestination == .thisPC)
+        store.goUp()
+        #expect(store.activeTab.title == "This PC")
+        store.goBack()
+        #expect(store.activeTab.location == .folder(drive))
+        store.navigate(to: .folder(URL(fileURLWithPath: "/")))
+        #expect(store.activeTab.canGoUp)
+        store.goUp()
+        #expect(store.activeTab.location == .thisPC)
+        store.goUp()
+        #expect(store.activeTab.location == .home)
+        #expect(!store.activeTab.canGoUp)
     }
 
     @MainActor

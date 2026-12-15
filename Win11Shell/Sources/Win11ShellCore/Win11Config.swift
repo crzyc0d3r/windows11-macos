@@ -22,7 +22,7 @@ public struct Win11Config: Codable, Equatable, Sendable {
 
     public init(
         taskbarHeight: Double = 48,
-        windowBarHeight: Double = 28,
+        windowBarHeight: Double = 34,
         taskbarAlignment: TaskbarAlignment = .center,
         taskbarAutoHide: Bool = false,
         showSearchButton: Bool = false,
@@ -81,6 +81,17 @@ public struct Win11Config: Codable, Equatable, Sendable {
     }
 
     public static let `default` = Win11Config()
+
+    /// Explorer owns its tab strip and window controls, even when running alone.
+    /// Do not place a second caption over it or reserve another row when snapping.
+    public func usesExternalBar(for bundleID: String) -> Bool {
+        showWindowChromeBar && bundleID != Self.default.fileExplorerBundleID
+            && !windowBarExcludedBundleIDs.contains(bundleID)
+    }
+
+    public func externalBarHeight(for bundleID: String) -> CGFloat {
+        usesExternalBar(for: bundleID) ? CGFloat(windowBarHeight) : 0
+    }
 }
 
 public final class Win11ConfigStore: @unchecked Sendable {

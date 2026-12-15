@@ -299,7 +299,7 @@ public enum ExplorerLocation: Sendable, Hashable, Codable {
         case .gallery:
             return "Gallery"
         case .thisPC:
-            return "This Mac"
+            return "This PC"
         case .recycleBin:
             return "Trash"
         case .network:
@@ -314,6 +314,14 @@ public enum ExplorerLocation: Sendable, Hashable, Codable {
         case .search(let query, _, _):
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? "Search" : "Search: \(trimmed)"
+        }
+    }
+
+    /// Locations rendered with the sortable list or icon grid in ContentAreaView.
+    public var supportsFolderLayout: Bool {
+        switch self {
+        case .folder, .recycleBin, .search: return true
+        case .home, .gallery, .thisPC, .network: return false
         }
     }
 
@@ -335,7 +343,7 @@ public enum ExplorerLocation: Sendable, Hashable, Codable {
         case .gallery:
             return "Gallery"
         case .thisPC:
-            return "This Mac"
+            return "This PC"
         case .recycleBin:
             return "Trash"
         case .network:
@@ -375,6 +383,7 @@ public enum ExplorerLocation: Sendable, Hashable, Codable {
                 return .applications
             }
             if std.path == "/" { return .hardDrive }
+            if std.deletingLastPathComponent().path == "/Volumes" { return .externalDrive }
             return .folder
         }
     }
@@ -556,18 +565,7 @@ public struct ExplorerTab: Identifiable, Sendable, Hashable, Codable {
 
     public var canGoBack: Bool { !backStack.isEmpty }
     public var canGoForward: Bool { !forwardStack.isEmpty }
-    public var canGoUp: Bool {
-        switch location {
-        case .folder(let url):
-            return url.standardizedFileURL.path != "/"
-        case .search(_, let scope, _):
-            return scope.standardizedFileURL.path != "/"
-        case .home:
-            return false
-        case .gallery, .thisPC, .recycleBin, .network:
-            return true
-        }
-    }
+    public var canGoUp: Bool { location != .home }
 
     public init(
         id: UUID = UUID(),
@@ -609,6 +607,15 @@ public enum VolumeKind: String, Sendable, Hashable, Codable, CaseIterable {
     case externalDrive
     case networkDrive
     case cloudDrive
+
+    public var iconKind: LocationIconKind {
+        switch self {
+        case .internalDrive: .hardDrive
+        case .externalDrive: .externalDrive
+        case .networkDrive: .networkDrive
+        case .cloudDrive: .cloudDrive
+        }
+    }
 }
 
 public struct VolumeInfo: Identifiable, Sendable, Hashable, Codable {
@@ -919,7 +926,7 @@ public enum LaunchTarget: String, Sendable, Hashable, Codable, CaseIterable {
     public var displayTitle: String {
         switch self {
         case .home: return "Home"
-        case .thisPC: return "This Mac"
+        case .thisPC: return "This PC"
         case .lastSession: return "Restore previous tabs"
         }
     }

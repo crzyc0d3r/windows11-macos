@@ -17,27 +17,16 @@ extension FluentTheme {
 
 /// Transparent titlebar region that allows dragging the window and double-clicking to zoom.
 struct WindowDragArea: NSViewRepresentable {
+    let controls: ExplorerWindowControls
+
     func makeNSView(context: Context) -> WindowDragNSView {
-        WindowDragNSView()
+        let view = WindowDragNSView()
+        view.controls = controls
+        return view
     }
 
-    func updateNSView(_ nsView: WindowDragNSView, context: Context) {}
-}
-
-final class WindowDragNSView: NSView {
-    override var mouseDownCanMoveWindow: Bool {
-        !WindowConfiguratorNSView.shouldHideNativeTrafficLights
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard !WindowConfiguratorNSView.shouldHideNativeTrafficLights else {
-            return
-        }
-        if event.clickCount == 2 {
-            window?.zoom(nil)
-        } else {
-            window?.performDrag(with: event)
-        }
+    func updateNSView(_ nsView: WindowDragNSView, context: Context) {
+        nsView.controls = controls
     }
 }
 
@@ -58,7 +47,7 @@ struct ChromeIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: iconSize, weight: .medium))
+                .font(.system(size: iconSize, weight: .regular))
                 .foregroundStyle(foregroundColor)
                 .frame(width: size, height: size)
                 .background(
@@ -105,32 +94,13 @@ struct ShareMenuButton: View {
     let isSnapshotMode: Bool
     let isDisabled: Bool
 
-    @Environment(\.fluentTheme) private var theme
-    @State private var isHovered = false
     @State private var anchorView: NSView?
 
     var body: some View {
-        Button {
+        CommandIconButton(symbol: .share, isEnabled: !isDisabled, tooltip: "Share") {
             presentSharePicker()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 13, weight: .medium))
-            }
-            .foregroundStyle(isDisabled ? theme.palette.textSecondary.opacity(0.4) : theme.palette.textPrimary)
-            .frame(width: 32, height: 32)
-            .background(
-                RoundedRectangle(cornerRadius: theme.cornerRadiusSmall, style: .continuous)
-                    .fill(!isDisabled && isHovered ? theme.palette.hoverFill : .clear)
-            )
-            .background(ShareAnchorRepresentable(anchorView: $anchorView))
         }
-        .buttonStyle(.plain)
-        .disabled(isDisabled)
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .help("Share")
+        .background(ShareAnchorRepresentable(anchorView: $anchorView))
     }
 
     private func presentSharePicker() {
@@ -294,7 +264,7 @@ enum ChromeFilesystemHelper {
         store: ExplorerStore
     ) -> [String] {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let specials = ["Home", "Gallery", "This Mac", "Trash", "Network"]
+        let specials = ["Home", "Gallery", ExplorerLocation.thisPC.displayTitle, "Trash", "Network"]
 
         var candidates: [String] = []
         if trimmed.isEmpty {

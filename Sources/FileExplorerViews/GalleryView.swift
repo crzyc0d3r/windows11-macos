@@ -133,10 +133,8 @@ public struct GalleryView: View {
                         .onTapGesture {
                             store.deselectAll()
                         }
-                        .overlay {
-                            RightClickHandlerOverlay {
-                                store.showContextMenu(for: .background(.gallery))
-                            }
+                        .onCanvasRightClick {
+                            store.showContextMenu(for: .background(.gallery))
                         }
 
                         timelineScrubber(proxy: proxy)

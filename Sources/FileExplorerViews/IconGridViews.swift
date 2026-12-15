@@ -27,9 +27,16 @@ public struct IconGridViews: View {
         store.activeTab.viewMode
     }
 
+    private var gridInsets: EdgeInsets {
+        if viewMode == .extraLargeIcons || viewMode == .largeIcons {
+            return EdgeInsets(top: 6, leading: 15, bottom: 6, trailing: 8)
+        }
+        return EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12)
+    }
+
     public var body: some View {
         GeometryReader { geo in
-            let availableWidth = max(120, geo.size.width - 24)
+            let availableWidth = max(120, geo.size.width - gridInsets.leading - gridInsets.trailing)
             let columnCount = computedColumnCount(for: availableWidth)
 
             ScrollViewReader { proxy in
@@ -58,7 +65,7 @@ public struct IconGridViews: View {
                             itemsContainer(items: store.currentItems, availableWidth: availableWidth)
                         }
                     }
-                    .padding(12)
+                    .padding(gridInsets)
                     .frame(minWidth: geo.size.width, alignment: .topLeading)
                 }
                 .onChange(of: store.activeTab.anchorURL) { _, newAnchor in
@@ -116,10 +123,16 @@ public struct IconGridViews: View {
 
         case .extraLargeIcons, .largeIcons, .mediumIcons, .smallIcons, .details:
             let spec = iconSpec(for: viewMode)
+            // Use the same column count for keyboard navigation and rendering.
+            // Keep large icons on a stable pitch while resizing the window.
+            let columns = spec.isLarge
+                ? Array(repeating: GridItem(.fixed(spec.cellWidth), spacing: spec.spacing),
+                        count: computedColumnCount(for: availableWidth))
+                : [GridItem(.adaptive(minimum: spec.cellWidth, maximum: spec.cellWidth + 16), spacing: spec.spacing)]
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: spec.cellWidth, maximum: spec.cellWidth + 16), spacing: spec.spacing)],
+                columns: columns,
                 alignment: .leading,
-                spacing: spec.spacing
+                spacing: spec.isLarge ? 1 : spec.spacing
             ) {
                 ForEach(items) { item in
                     iconGridCell(item, spec: spec)
@@ -135,14 +148,15 @@ public struct IconGridViews: View {
         let spacing: CGFloat
         let fontSize: CGFloat
         let lineLimit: Int
+        var isLarge: Bool { iconSize >= 96 }
     }
 
     private func iconSpec(for mode: ViewMode) -> IconLayoutSpec {
         switch mode {
         case .extraLargeIcons:
-            return IconLayoutSpec(cellWidth: 256, iconSize: 128, spacing: 14, fontSize: 13, lineLimit: 2)
+            return IconLayoutSpec(cellWidth: 180, iconSize: 158, spacing: 10, fontSize: 12, lineLimit: 2)
         case .largeIcons:
-            return IconLayoutSpec(cellWidth: 148, iconSize: 84, spacing: 10, fontSize: 12.5, lineLimit: 2)
+            return IconLayoutSpec(cellWidth: 132, iconSize: 104, spacing: 10, fontSize: 12, lineLimit: 2)
         case .mediumIcons:
             return IconLayoutSpec(cellWidth: 110, iconSize: 56, spacing: 8, fontSize: 12, lineLimit: 2)
         case .smallIcons, .list, .details, .tiles, .content:
@@ -172,10 +186,12 @@ public struct IconGridViews: View {
         let isDropTargeted = dropTargetedURL == item.url
         let isCut = ExplorerViewFormatting.isCut(item, in: store)
         let isRenaming = store.inlineRenamingURL == item.url
+        let neutralSelection = spec.isLarge && theme.isDark && isSelected && !isDropTargeted
+        let shape = RoundedRectangle(cornerRadius: spec.isLarge ? 0 : theme.cornerRadiusMedium, style: .continuous)
 
         return ZStack(alignment: .topLeading) {
             VStack(spacing: 8) {
-                FileThumbnailView(item: item, size: spec.iconSize, isCut: isCut)
+                FileThumbnailView(item: item, size: spec.iconSize)
                     .frame(height: spec.iconSize)
 
                 if isRenaming {
@@ -201,8 +217,10 @@ public struct IconGridViews: View {
                         .frame(maxWidth: .infinity)
                 }
             }
-            .padding(8)
+            .padding(.horizontal, 8)
+            .padding(.vertical, spec.isLarge ? 3 : 8)
             .frame(width: spec.cellWidth)
+            .frame(minHeight: spec.isLarge ? spec.iconSize + 30 : nil, alignment: .top)
 
             if store.settings.showCheckboxes && (isHovered || isSelected) {
                 FluentCheckbox(isChecked: isSelected) {
@@ -212,14 +230,12 @@ public struct IconGridViews: View {
                 .padding(6)
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
-                .fill(cellBackground(isSelected: isSelected, isHovered: isHovered, isDropTargeted: isDropTargeted))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
-                .stroke(cellBorder(isSelected: isSelected, isDropTargeted: isDropTargeted), lineWidth: isDropTargeted ? 1.5 : 1)
-        )
+        .background(shape.fill(neutralSelection
+            ? Color.white.opacity(isHovered ? 0.27 : 0.23)
+            : cellBackground(isSelected: isSelected, isHovered: isHovered, isDropTargeted: isDropTargeted)))
+        .overlay(shape.strokeBorder(neutralSelection
+            ? Color.white.opacity(0.70)
+            : cellBorder(isSelected: isSelected, isDropTargeted: isDropTargeted), lineWidth: isDropTargeted ? 1.5 : 1))
         .opacity(isCut ? 0.5 : 1.0)
         .modifier(
             GridItemModifier(
@@ -499,11 +515,6 @@ private struct GridItemModifier: ViewModifier {
             ) { providers in
                 guard item.isDirectory && !item.isPackage else { return false }
                 return ExplorerDropHelper.handleDrop(providers: providers, into: item.url, store: store)
-            }
-            .overlay {
-                RightClickHandlerOverlay {
-                    ItemInteractionHandler.handleRightClick(item: item, store: store, onFocusCanvas: onFocusCanvas)
-                }
             }
     }
 }

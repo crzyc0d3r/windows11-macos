@@ -4,17 +4,13 @@ import FileExplorerDesign
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Windows 11 24H2 left Navigation Pane with draggable width splitter (`180...420px`),
-/// `Home`, `Gallery`, `Quick Access`, `Cloud Storage`, expandable `This PC` tree, `Network`, and `Recycle Bin`.
 public struct NavigationPaneView: View {
     public let store: ExplorerStore
 
     @Environment(\.fluentTheme) private var theme
     @State private var isQuickAccessExpanded = true
-    @State private var isCloudExpanded = true
     @State private var isThisPCExpanded = true
-    @State private var lazyChildrenByURL: [URL: [SidebarTreeNode]] = [:]
-    @State private var loadingFolderURLs: Set<URL> = []
+    @State private var isNetworkExpanded = true
     @State private var dragStartWidth: CGFloat?
     @State private var isSplitterHovered = false
     @State private var didPushResizeCursor = false
@@ -24,229 +20,142 @@ public struct NavigationPaneView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    topLocationsSection
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                SidebarRowView(
+                    title: ExplorerLocation.home.displayTitle,
+                    iconKind: .home,
+                    isSelected: store.activeTab.location == .home,
+                    store: store
+                ) {
+                    store.navigate(to: .home)
+                }
+                .contextMenu {
+                    Button("Open in new tab") { store.newTab(at: .home) }
+                    if !store.pinnedFolders.isEmpty {
+                        Button(isQuickAccessExpanded ? "Collapse Quick access" : "Expand Quick access") {
+                            isQuickAccessExpanded.toggle()
+                        }
+                    }
+                }
+
+                SidebarRowView(
+                    title: ExplorerLocation.gallery.displayTitle,
+                    iconKind: .gallery,
+                    isSelected: store.activeTab.location == .gallery,
+                    store: store
+                ) {
+                    store.navigate(to: .gallery)
+                }
+
+                ForEach(store.cloudLocations) { cloud in
+                    volumeBranch(cloud, indent: 0)
+                }
+
+                if !store.pinnedFolders.isEmpty && isQuickAccessExpanded {
                     sectionDivider
                     quickAccessSection
-
-                    if !store.cloudLocations.isEmpty {
-                        sectionDivider
-                        cloudStorageSection
-                    }
-
-                    sectionDivider
-                    thisPCSection
-                    sectionDivider
-                    bottomLocationsSection
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 8)
-            }
-            .frame(width: clampedSidebarWidth)
-            .background(theme.palette.navPane)
 
-            splitterHandle
+                sectionDivider
+                driveSection(location: .thisPC, isExpanded: $isThisPCExpanded)
+                driveSection(location: .network, isExpanded: $isNetworkExpanded)
+
+                SidebarRowView(
+                    title: ExplorerLocation.recycleBin.displayTitle,
+                    iconKind: store.isTrashEmpty ? .recycleBinEmpty : .recycleBinFull,
+                    isSelected: store.activeTab.location == .recycleBin,
+                    store: store
+                ) {
+                    store.navigate(to: .recycleBin)
+                }
+            }
+            .padding(.leading, 2)
+            .padding(.trailing, 3)
+            .padding(.vertical, 6)
         }
+        .frame(width: clampedSidebarWidth)
+        .background(theme.palette.navPane)
+        .overlay(alignment: .trailing) { splitterHandle }
     }
 
     private var clampedSidebarWidth: CGFloat {
         min(420, max(180, store.settings.sidebarWidth))
     }
 
-    // MARK: - Sections
-
-    private var topLocationsSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            SidebarRowView(
-                title: "Home",
-                iconKind: .home,
-                isSelected: store.activeTab.location == .home,
-                store: store
-            ) {
-                store.navigate(to: .home)
-            }
-
-            SidebarRowView(
-                title: "Gallery",
-                iconKind: .gallery,
-                isSelected: store.activeTab.location == .gallery,
-                store: store
-            ) {
-                store.navigate(to: .gallery)
-            }
-        }
-    }
-
     private var quickAccessSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            SidebarSectionHeader(
-                title: "Quick access",
-                isExpanded: $isQuickAccessExpanded
-            )
-
-            if isQuickAccessExpanded {
-                ForEach(store.pinnedFolders) { folder in
-                    let location = ExplorerLocation.folder(folder.url)
-                    SidebarRowView(
-                        title: folder.title,
-                        iconKind: FluentIconKind(locationIcon: location.iconKind),
-                        isSelected: isFolderActive(folder.url),
-                        showPinGlyph: true,
-                        dropTargetURL: folder.url,
-                        store: store
-                    ) {
-                        store.navigate(to: location)
-                    }
-                    .contextMenu {
-                        Button("Open") {
-                            store.navigate(to: location)
-                        }
-                        Button("Open in new tab") {
-                            store.newTab(at: location)
-                        }
-                        Divider()
-                        Button("Unpin from Quick access") {
-                            store.unpinFolder(url: folder.url)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var cloudStorageSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            SidebarSectionHeader(
-                title: "Cloud Storage",
-                isExpanded: $isCloudExpanded
-            )
-
-            if isCloudExpanded {
-                ForEach(store.cloudLocations) { cloud in
-                    SidebarRowView(
-                        title: cloud.name,
-                        iconKind: .cloudDrive,
-                        isSelected: isFolderActive(cloud.url),
-                        dropTargetURL: cloud.url,
-                        store: store
-                    ) {
-                        store.navigate(to: .folder(cloud.url))
-                    }
-                }
-            }
-        }
-    }
-
-    private var thisPCSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        ForEach(store.pinnedFolders) { folder in
+            let location = ExplorerLocation.folder(folder.url)
             SidebarRowView(
-                title: "This Mac",
-                iconKind: .thisPC,
-                isSelected: store.activeTab.location == .thisPC,
-                disclosureExpanded: isThisPCExpanded,
-                onToggleDisclosure: {
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        isThisPCExpanded.toggle()
-                    }
-                },
+                title: folder.title,
+                iconKind: FluentIconKind(locationIcon: location.iconKind),
+                isSelected: isFolderActive(folder.url),
+                onUnpin: { store.unpinFolder(url: folder.url) },
+                dropTargetURL: folder.url,
                 store: store
             ) {
-                store.navigate(to: .thisPC)
+                store.navigate(to: location)
             }
+            .contextMenu {
+                Button("Open") { store.navigate(to: location) }
+                Button("Open in new tab") { store.newTab(at: location) }
+                Divider()
+                Button("Unpin from Quick access") { store.unpinFolder(url: folder.url) }
+            }
+        }
+    }
 
-            if isThisPCExpanded {
-                ForEach(standardUserFolders, id: \.url) { entry in
-                    SidebarRowView(
-                        title: entry.title,
-                        iconKind: FluentIconKind(locationIcon: entry.iconKind),
-                        isSelected: isFolderActive(entry.url),
-                        indentLevel: 1,
-                        dropTargetURL: entry.url,
-                        store: store
-                    ) {
-                        store.navigate(to: .folder(entry.url))
-                    }
-                }
-
-                ForEach(store.sidebarTreeNodes) { node in
-                    SidebarTreeBranchView(
-                        node: node,
-                        indentLevel: 1,
-                        store: store,
-                        lazyChildrenByURL: $lazyChildrenByURL,
-                        loadingFolderURLs: $loadingFolderURLs,
-                        isFolderActive: isFolderActive
-                    )
-                }
-
-                ForEach(deduplicatedVolumes) { volume in
-                    let iconKind: FluentIconKind = {
-                        switch volume.volumeKind {
-                        case .internalDrive: return .hardDrive
-                        case .externalDrive: return .externalDrive
-                        case .networkDrive: return .networkDrive
-                        case .cloudDrive: return .cloudDrive
-                        }
-                    }()
-                    SidebarRowView(
-                        title: volume.name,
-                        iconKind: iconKind,
-                        isSelected: isFolderActive(volume.url),
-                        indentLevel: 1,
-                        dropTargetURL: volume.url,
-                        store: store
-                    ) {
-                        store.navigate(to: .folder(volume.url))
-                    }
+    private func driveSection(location: ExplorerLocation, isExpanded: Binding<Bool>) -> some View {
+        let network = location == .network
+        let drives = store.volumes.filter { ($0.volumeKind == .networkDrive) == network }
+        return VStack(alignment: .leading, spacing: 0) {
+            SidebarRowView(
+                title: location.displayTitle,
+                iconKind: FluentIconKind(locationIcon: location.iconKind),
+                isSelected: store.activeTab.location == location,
+                disclosureExpanded: drives.isEmpty ? nil : isExpanded.wrappedValue,
+                onToggleDisclosure: { isExpanded.wrappedValue.toggle() },
+                store: store
+            ) {
+                store.navigate(to: location)
+            }
+            if isExpanded.wrappedValue {
+                ForEach(drives) { volume in
+                    volumeBranch(volume, indent: 1)
                 }
             }
         }
     }
 
-    private var bottomLocationsSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            SidebarRowView(
-                title: "Network",
-                iconKind: .networkDrive,
-                isSelected: store.activeTab.location == .network,
-                store: store
-            ) {
-                store.navigate(to: .network)
-            }
-
-            SidebarRowView(
-                title: "Trash",
-                iconKind: store.isTrashEmpty ? .recycleBinEmpty : .recycleBinFull,
-                isSelected: store.activeTab.location == .recycleBin,
-                store: store
-            ) {
-                store.navigate(to: .recycleBin)
-            }
+    // Mounted drives also appear as children of the startup disk in the store.
+    // Promote them to sibling rows while keeping their actual folder trees.
+    private func volumeBranch(_ volume: VolumeInfo, indent: Int) -> some View {
+        let roots = store.sidebarTreeNodes
+        let path = volume.url.standardizedFileURL.path
+        let existing = roots.first { $0.url.standardizedFileURL.path == path }
+            ?? roots.first(where: { $0.url.path == "/" })?.children?.first { $0.url.standardizedFileURL.path == path }
+        var children = existing?.children
+        if path == "/" {
+            let volumePaths = Set(store.volumes.map { $0.url.standardizedFileURL.path })
+            children?.removeAll { volumePaths.contains($0.url.standardizedFileURL.path) }
         }
-    }
-
-    private var standardUserFolders: [(title: String, url: URL, iconKind: LocationIconKind)] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return [
-            ("Desktop", home.appendingPathComponent("Desktop", isDirectory: true), .desktop),
-            ("Downloads", home.appendingPathComponent("Downloads", isDirectory: true), .downloads),
-            ("Documents", home.appendingPathComponent("Documents", isDirectory: true), .documents),
-            ("Pictures", home.appendingPathComponent("Pictures", isDirectory: true), .pictures),
-            ("Music", home.appendingPathComponent("Music", isDirectory: true), .music),
-            ("Videos", home.appendingPathComponent("Movies", isDirectory: true), .videos)
-        ]
-    }
-
-    private var deduplicatedVolumes: [VolumeInfo] {
-        let treeRootURLs = Set(store.sidebarTreeNodes.map { $0.url.standardizedFileURL })
-        return store.volumes.filter { !treeRootURLs.contains($0.url.standardizedFileURL) }
+        let node = SidebarTreeNode(
+            url: existing?.url ?? volume.url, name: volume.name, iconKind: volume.volumeKind.iconKind,
+            children: children, isExpanded: existing?.isExpanded ?? false,
+            hasChildren: existing?.hasChildren ?? true
+        )
+        return SidebarTreeBranchView(
+            node: node,
+            indentLevel: indent,
+            store: store,
+            managedByStore: existing != nil,
+            isFolderActive: isFolderActive
+        )
     }
 
     private func isFolderActive(_ url: URL) -> Bool {
         if case .folder(let current) = store.activeTab.location {
-            return current.standardizedFileURL == url.standardizedFileURL
+            return current.standardizedFileURL.path == url.standardizedFileURL.path
         }
         return false
     }
@@ -255,197 +164,108 @@ public struct NavigationPaneView: View {
         Rectangle()
             .fill(theme.palette.borderSubtle)
             .frame(height: 1)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 8)
+            .frame(height: theme.rowHeight)
     }
-
-    // MARK: - Draggable Splitter
 
     private var splitterHandle: some View {
-        ZStack {
-            Rectangle()
-                .fill(isSplitterHovered ? theme.palette.accentBlue.opacity(0.45) : theme.palette.borderSubtle)
-                .frame(width: isSplitterHovered ? 2 : 1)
-        }
-        .frame(width: 5)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            isSplitterHovered = hovering
-            if hovering && !didPushResizeCursor {
-                NSCursor.resizeLeftRight.push()
-                didPushResizeCursor = true
-            } else if !hovering && didPushResizeCursor {
-                NSCursor.pop()
-                didPushResizeCursor = false
+        Rectangle()
+            .fill(isSplitterHovered ? theme.palette.accentBlue : theme.palette.borderSubtle)
+            .frame(width: 2)
+            .frame(width: 5, alignment: .trailing)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                isSplitterHovered = hovering
+                if hovering && !didPushResizeCursor {
+                    NSCursor.resizeLeftRight.push()
+                    didPushResizeCursor = true
+                } else if !hovering && didPushResizeCursor {
+                    NSCursor.pop()
+                    didPushResizeCursor = false
+                }
             }
-        }
-        .onDisappear {
-            if didPushResizeCursor {
-                NSCursor.pop()
-                didPushResizeCursor = false
+            .onDisappear {
+                if didPushResizeCursor {
+                    NSCursor.pop()
+                    didPushResizeCursor = false
+                }
             }
-        }
-        .gesture(
-            DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                .onChanged { value in
-                    if dragStartWidth == nil {
-                        dragStartWidth = clampedSidebarWidth
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        if dragStartWidth == nil {
+                            dragStartWidth = clampedSidebarWidth
+                        }
+                        store.setSidebarWidth((dragStartWidth ?? clampedSidebarWidth) + value.translation.width)
                     }
-                    let start = dragStartWidth ?? clampedSidebarWidth
-                    store.setSidebarWidth(start + value.translation.width)
-                }
-                .onEnded { _ in
-                    dragStartWidth = nil
-                }
-        )
+                    .onEnded { _ in dragStartWidth = nil }
+            )
     }
 }
-
-// MARK: - Recursive Tree Branch
 
 private struct SidebarTreeBranchView: View {
     let node: SidebarTreeNode
     let indentLevel: Int
     let store: ExplorerStore
-    @Binding var lazyChildrenByURL: [URL: [SidebarTreeNode]]
-    @Binding var loadingFolderURLs: Set<URL>
+    let managedByStore: Bool
     let isFolderActive: (URL) -> Bool
 
+    // A cloud root can exist outside the mounted-volume tree. It still uses
+    // the store's folder loader, including its hidden-files and snapshot rules.
+    @State private var locallyExpanded = false
+    @State private var localChildren: [SidebarTreeNode]?
+
     var body: some View {
-        let resolvedChildren = effectiveChildren
-        let canExpand = node.hasChildren || !(resolvedChildren?.isEmpty ?? true)
+        let children = localChildren ?? node.children
+        let canExpand = children.map { !$0.isEmpty } ?? node.hasChildren
+        let expanded = managedByStore ? node.isExpanded : locallyExpanded
 
         SidebarRowView(
             title: node.name,
             iconKind: FluentIconKind(locationIcon: node.iconKind),
             isSelected: isFolderActive(node.url),
             indentLevel: indentLevel,
-            disclosureExpanded: canExpand ? node.isExpanded : nil,
-            onToggleDisclosure: canExpand ? { toggleExpansion() } : nil,
+            disclosureExpanded: canExpand ? expanded : nil,
+            onToggleDisclosure: toggleExpansion,
             dropTargetURL: node.url,
             store: store
         ) {
             store.navigate(to: .folder(node.url))
         }
+        .contextMenu {
+            Button("Open in new tab") { store.newTab(at: .folder(node.url)) }
+            if store.isPinned(url: node.url) {
+                Button("Unpin from Quick access") { store.unpinFolder(url: node.url) }
+            } else {
+                Button("Pin to Quick access") { store.pinFolder(url: node.url, title: node.name) }
+            }
+        }
+        .task(id: locallyExpanded) {
+            guard locallyExpanded, children == nil else { return }
+            let loaded = await store.loadChildFolders(of: node.url)
+            if !Task.isCancelled { localChildren = loaded }
+        }
 
-        if node.isExpanded, let children = resolvedChildren, !children.isEmpty {
+        if expanded, let children {
             ForEach(children) { child in
                 SidebarTreeBranchView(
                     node: child,
                     indentLevel: indentLevel + 1,
                     store: store,
-                    lazyChildrenByURL: $lazyChildrenByURL,
-                    loadingFolderURLs: $loadingFolderURLs,
+                    managedByStore: managedByStore,
                     isFolderActive: isFolderActive
                 )
             }
         }
     }
 
-    private var effectiveChildren: [SidebarTreeNode]? {
-        if let modelChildren = node.children, !modelChildren.isEmpty {
-            return modelChildren
-        }
-        return lazyChildrenByURL[node.url]
-    }
-
     private func toggleExpansion() {
-        if node.isExpanded {
+        if !managedByStore {
+            locallyExpanded.toggle()
+        } else if node.isExpanded {
             store.collapseSidebarNode(url: node.url)
         } else {
             store.expandSidebarNode(url: node.url)
-            loadChildrenIfNeeded()
-        }
-    }
-
-    private func loadChildrenIfNeeded() {
-        let hasModelChildren = !(node.children?.isEmpty ?? true)
-        guard !hasModelChildren,
-              lazyChildrenByURL[node.url] == nil,
-              !loadingFolderURLs.contains(node.url),
-              !store.snapshotMode else {
-            return
-        }
-
-        let targetURL = node.url
-        let showHidden = store.settings.showHiddenFiles
-        loadingFolderURLs.insert(targetURL)
-
-        Task { @MainActor in
-            let loaded = await Task.detached(priority: .utility) { () -> [SidebarTreeNode] in
-                let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey, .isHiddenKey]
-                guard let urls = try? FileManager.default.contentsOfDirectory(
-                    at: targetURL,
-                    includingPropertiesForKeys: keys,
-                    options: [.skipsPackageDescendants]
-                ) else {
-                    return []
-                }
-
-                return urls.compactMap { url -> SidebarTreeNode? in
-                    guard let values = try? url.resourceValues(forKeys: Set(keys)),
-                          values.isDirectory == true,
-                          values.isPackage != true else {
-                        return nil
-                    }
-                    let isHidden = (values.isHidden == true) || url.lastPathComponent.hasPrefix(".")
-                    if !showHidden && isHidden {
-                        return nil
-                    }
-                    return SidebarTreeNode(
-                        url: url,
-                        name: url.lastPathComponent,
-                        iconKind: ExplorerLocation.folder(url).iconKind,
-                        children: nil,
-                        isExpanded: false,
-                        hasChildren: true
-                    )
-                }
-                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-            }.value
-
-            lazyChildrenByURL[targetURL] = loaded
-            loadingFolderURLs.remove(targetURL)
-        }
-    }
-}
-
-// MARK: - Section Header & Sidebar Row
-
-private struct SidebarSectionHeader: View {
-    let title: String
-    @Binding var isExpanded: Bool
-
-    @Environment(\.fluentTheme) private var theme
-    @State private var isHovered = false
-
-    var body: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isExpanded.toggle()
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(theme.palette.textSecondary)
-                    .frame(width: 12)
-                Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(theme.palette.textSecondary)
-                Spacer()
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(isHovered ? theme.palette.hoverFill : .clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            isHovered = hovering
         }
     }
 }
@@ -455,10 +275,10 @@ private struct SidebarRowView: View {
     let iconKind: FluentIconKind
     let isSelected: Bool
     var indentLevel: Int = 0
-    var showPinGlyph: Bool = false
-    var disclosureExpanded: Bool? = nil
-    var onToggleDisclosure: (() -> Void)? = nil
-    var dropTargetURL: URL? = nil
+    var onUnpin: (() -> Void)?
+    var disclosureExpanded: Bool?
+    var onToggleDisclosure: (() -> Void)?
+    var dropTargetURL: URL?
     let store: ExplorerStore
     let action: () -> Void
 
@@ -467,69 +287,63 @@ private struct SidebarRowView: View {
     @State private var isDropTargeted = false
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(rowFill)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .stroke(isDropTargeted ? theme.palette.accentBlue : .clear, lineWidth: 1.5)
-                )
-
-            // Signature Windows 11 3px × 16px vertical accent pill on the left edge.
-            if isSelected {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(theme.palette.accentBlue)
-                    .frame(width: 3, height: 16)
-                    .padding(.leading, 2)
+        HStack(spacing: 0) {
+            if let disclosureExpanded, let onToggleDisclosure {
+                Button(action: onToggleDisclosure) {
+                    Image(systemName: disclosureExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.palette.textPrimary.opacity(0.85))
+                        .frame(width: 30, height: theme.rowHeight)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(disclosureExpanded ? "Collapse \(title)" : "Expand \(title)")
             }
 
-            HStack(spacing: 7) {
-                if let disclosureExpanded, let onToggleDisclosure {
-                    Button(action: onToggleDisclosure) {
-                        Image(systemName: disclosureExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(theme.palette.textSecondary)
-                            .frame(width: 14, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    Spacer()
-                        .frame(width: 14)
+            Button(action: action) {
+                HStack(spacing: 5) {
+                    FluentIconView(kind: iconKind, size: 16)
+                    Text(title)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.palette.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
                 }
+                .padding(.leading, disclosureExpanded == nil ? 32 : 2)
+                .frame(maxWidth: .infinity, minHeight: theme.rowHeight, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .help(title)
 
-                FluentIconView(kind: iconKind, size: 16)
-
-                Text(title)
-                    .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(theme.palette.textPrimary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 4)
-
-                if showPinGlyph {
+            if let onUnpin {
+                Button(action: onUnpin) {
                     Image(systemName: "pin.fill")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(theme.palette.textSecondary.opacity(0.7))
+                        .font(.system(size: 10))
+                        .foregroundStyle(theme.palette.textSecondary)
                         .rotationEffect(.degrees(45))
+                        .frame(width: 20, height: theme.rowHeight)
+                        .contentShape(Rectangle())
                 }
+                .help("Unpin from Quick access")
+                .accessibilityLabel("Unpin \(title) from Quick access")
             }
-            .padding(.leading, 6 + CGFloat(indentLevel) * 14)
-            .padding(.trailing, 8)
         }
-        .frame(height: theme.isCompact ? 24 : 28)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: action)
-        .onHover { hovering in
-            isHovered = hovering
+        .buttonStyle(.plain)
+        .padding(.leading, min(CGFloat(indentLevel) * 10, 90))
+        .frame(height: theme.rowHeight)
+        .background(rowFill.padding(.vertical, 0.5))
+        .overlay {
+            if isDropTargeted {
+                Rectangle().strokeBorder(theme.palette.accentBlue, lineWidth: 1)
+            }
         }
+        .onHover { isHovered = $0 }
         .onDrop(
             of: [.fileURL],
             isTargeted: Binding(
                 get: { isDropTargeted },
-                set: { targeted in
-                    isDropTargeted = (dropTargetURL != nil) && targeted
-                }
+                set: { isDropTargeted = (dropTargetURL != nil) && $0 }
             )
         ) { providers in
             guard let dropTargetURL else { return false }
@@ -542,12 +356,8 @@ private struct SidebarRowView: View {
     }
 
     private var rowFill: Color {
-        if isDropTargeted || isSelected {
-            return theme.palette.selectionFill
-        }
-        if isHovered {
-            return theme.palette.hoverFill
-        }
-        return .clear
+        if isDropTargeted { return theme.palette.selectionFill }
+        if isSelected { return theme.isDark ? Color(fluentHex: 0x333333) : Color.black.opacity(0.08) }
+        return isHovered ? theme.palette.hoverFill : .clear
     }
 }

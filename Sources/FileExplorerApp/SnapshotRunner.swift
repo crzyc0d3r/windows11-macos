@@ -236,6 +236,44 @@ enum SnapshotRunner {
             }
         )
 
+        // A wide drive view exercises the integrated caption, pinned folders,
+        // seven-column grid, folder previews, and single-selection outline.
+        let drive = tempRoot.appendingPathComponent("Studio Drive", isDirectory: true)
+        let folders = [
+            "Archives", "Assets", "Audio", "Code", "Contracts", "Design", "Documents", "Exports",
+            "Fonts", "Illustrations", "Layouts", "Media", "Notes", "Projects", "Reports", "Workspace"
+        ]
+        for folder in folders {
+            try FileManager.default.createDirectory(at: drive.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        for (source, destination) in [
+            ("Q4 Roadmap.pdf", "Archives/Roadmap.pdf"), ("HeroBanner.png", "Assets/Banner.png"),
+            ("Package.swift", "Code/Package.swift"), ("Q4 Roadmap.pdf", "Contracts/Agreement.pdf"),
+            ("FluentTokens.json", "Design/Tokens.json"), ("README.md", "Notes/README.md"),
+            ("HeroBanner.png", "Media/Banner.png"), ("Release_Build.zip", "Release.zip")
+        ] {
+            try FileManager.default.copyItem(at: fixturesDir.appendingPathComponent(source), to: drive.appendingPathComponent(destination))
+        }
+        try "Item,Count\nFolders,16\n".write(to: drive.appendingPathComponent("Inventory.csv"), atomically: true, encoding: .utf8)
+        try "<title>Workspace</title>".write(to: drive.appendingPathComponent("Index.html"), atomically: true, encoding: .utf8)
+        let driveItems = try fs.listDirectory(at: drive, includeHidden: false)
+        try renderScenario(
+            name: "11_drive_dark.png", outputDirectory: outputDirectory, isDark: true,
+            size: NSSize(width: 1586, height: 966)
+        ) { store in
+            store.settings.theme = .dark
+            store.volumes = store.volumes.filter { $0.volumeKind == .internalDrive }
+            store.volumes.append(VolumeInfo(url: drive, name: drive.lastPathComponent,
+                                            volumeKind: .externalDrive, totalBytes: 512_000_000_000, freeBytes: 187_000_000_000))
+            store.navigate(to: .folder(drive))
+            store.currentItems = driveItems
+            store.setGroupBy(.none)
+            store.setViewMode(.extraLargeIcons)
+            if let item = driveItems.first(where: { $0.name == "Design" }) {
+                store.selectItem(url: item.url)
+            }
+        }
+
         _ = baseStore
     }
 
@@ -246,6 +284,7 @@ enum SnapshotRunner {
         outputDirectory: URL,
         isDark: Bool,
         contextMenuAnchorPoint: CGPoint? = nil,
+        size: NSSize = NSSize(width: 1440, height: 900),
         configure: (ExplorerStore) -> Void
     ) throws {
         let store = ExplorerStore(settings: .default, snapshotMode: true)
@@ -255,7 +294,6 @@ enum SnapshotRunner {
         let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         NSApp.appearance = appearance
 
-        let size = NSSize(width: 1440, height: 900)
         let window = NSWindow(
             contentRect: NSRect(x: -5000, y: -5000, width: size.width, height: size.height),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],

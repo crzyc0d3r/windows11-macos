@@ -9,6 +9,7 @@ let package = Package(
     ],
     products: [
         .library(name: "Win11ShellCore", targets: ["Win11ShellCore"]),
+        .library(name: "Win11ShellUI", targets: ["Win11ShellUI"]),
         .executable(name: "Win11ShellApp", targets: ["Win11ShellApp"])
     ],
     targets: [
@@ -16,9 +17,10 @@ let package = Package(
             name: "Win11ShellCore",
             dependencies: []
         ),
+        .target(name: "Win11ShellUI", dependencies: ["Win11ShellCore"]),
         .executableTarget(
             name: "Win11ShellApp",
-            dependencies: ["Win11ShellCore"],
+            dependencies: ["Win11ShellCore", "Win11ShellUI"],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
@@ -37,6 +39,10 @@ let package = Package(
         .testTarget(
             name: "Win11ShellCoreTests",
             dependencies: ["Win11ShellCore"]
+        ),
+        .testTarget(
+            name: "Win11ShellUITests",
+            dependencies: ["Win11ShellUI"]
         )
     ]
 )

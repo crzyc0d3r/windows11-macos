@@ -53,7 +53,7 @@ public struct MicaBackground: View {
                 : Color(fluentHex: 0xE8E8E8, opacity: 0.82)
         case .micaAlt:
             return theme.isDark
-                ? Color(fluentHex: 0x181818, opacity: 0.88)
+                ? theme.palette.micaAlt.opacity(0.94)
                 : Color(fluentHex: 0xE8E8E8, opacity: 0.82)
         case .commandBar:
             return theme.palette.commandBar.opacity(theme.isDark ? 0.88 : 0.86)

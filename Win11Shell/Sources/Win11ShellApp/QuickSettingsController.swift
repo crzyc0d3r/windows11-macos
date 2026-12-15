@@ -150,6 +150,10 @@ public final class QuickSettingsController {
     }
 
     public func show(on screen: NSScreen? = nil) {
+        let mouseLocation = NSEvent.mouseLocation
+        let mouseScreen = NSScreen.screens.first { NSMouseInRect(mouseLocation, $0.frame, false) }
+        guard let target = screen ?? mouseScreen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        system.selectBrightnessScreen(target)
         system.refresh(forceBluetooth: true)
         let hosting = NSHostingView(rootView: QuickSettingsView(
             model: model,
@@ -182,16 +186,11 @@ public final class QuickSettingsController {
         if let panel {
             panel.setContentSize(size)
             panel.contentView = hosting
-            let mouseLocation = NSEvent.mouseLocation
-            let mouseScreen = NSScreen.screens.first { NSMouseInRect(mouseLocation, $0.frame, false) }
-            let target = screen ?? mouseScreen ?? NSScreen.main ?? NSScreen.screens.first
-            if let target {
-                let x = target.frame.maxX - size.width - 12
-                let y = target.frame.minY + CGFloat(model.config.taskbarHeight) + 12
-                panel.setFrameOrigin(NSPoint(x: x, y: y))
-                NSApp.activate(ignoringOtherApps: true)
-                panel.makeKeyAndOrderFront(nil)
-            }
+            let x = target.frame.maxX - size.width - 12
+            let y = target.frame.minY + CGFloat(model.config.taskbarHeight) + 12
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
             dismissCoordinator.install(panel: panel) { [weak self] in
                 self?.dismiss()
             }
@@ -310,20 +309,7 @@ private struct QuickSettingsView: View {
 
             Divider()
 
-            // Brightness Slider
-            HStack(spacing: 12) {
-                Image(systemName: "sun.max.fill")
-                    .font(.system(size: 14))
-                    .frame(width: 22)
-                Slider(
-                    value: Binding(
-                        get: { system.brightness },
-                        set: { system.setBrightness($0) }
-                    ),
-                    in: 0.05...1.0
-                )
-                .disabled(!system.hasBrightnessControl)
-            }
+            brightnessControl
 
             // Volume Slider
             HStack(spacing: 12) {
@@ -380,6 +366,45 @@ private struct QuickSettingsView: View {
                 )
         )
         .onExitCommand { onDismiss() }
+    }
+
+    @ViewBuilder
+    private var brightnessControl: some View {
+        if let brightness = system.brightness {
+            let mode = brightness.usesSoftwareDimming ? "Software dimming" : "Brightness"
+            VStack(spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(system.brightnessDisplayName).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Text(mode)
+                    Text(brightness.level, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit()
+                }
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    Image(systemName: "sun.max.fill")
+                        .font(.system(size: 14))
+                        .frame(width: 22)
+                    Slider(
+                        value: Binding(
+                            get: { system.brightness?.level ?? brightness.level },
+                            set: { system.setBrightness($0) }
+                        ),
+                        in: brightness.range
+                    )
+                    .accessibilityLabel("\(system.brightnessDisplayName) \(mode)")
+                    .accessibilityValue(Text(brightness.level, format: .percent.precision(.fractionLength(0))))
+                }
+            }
+            .help(brightness.usesSoftwareDimming
+                  ? "Win11Shell dims this display in software. Return to 100% to remove dimming."
+                  : "Adjust the brightness of this display.")
+        } else {
+            Text("Display disconnected")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -540,37 +565,34 @@ private struct TrayOverflowView: View {
                 .font(.system(size: 13, weight: .semibold))
 
             if model.trayExtras.isEmpty {
-                Text("No third-party menu bar tray apps detected.")
+                Text("No status items available.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)
             } else {
                 ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+                    LazyVStack(spacing: 4) {
                         ForEach(model.trayExtras) { extra in
                             Button {
-                                AccessibilityBridge.performPress(extra.element)
                                 onDismiss()
+                                model.activateTrayExtra(extra)
                             } label: {
-                                VStack(spacing: 4) {
-                                    if let icon = extra.icon {
-                                        Image(nsImage: icon)
-                                            .resizable()
-                                            .frame(width: 22, height: 22)
-                                    } else {
-                                        Image(systemName: "app")
-                                            .frame(width: 22, height: 22)
+                                HStack(spacing: 8) {
+                                    if extra.systemSymbol != nil || extra.icon != nil {
+                                        TrayExtraIcon(item: extra, size: 16)
                                     }
-                                    Text(extra.appName)
-                                        .font(.system(size: 9.5))
+                                    Text(extra.label)
+                                        .font(.system(size: 12))
                                         .lineLimit(1)
                                 }
-                                .frame(maxWidth: .infinity)
-                                .padding(6)
+                                .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
                                 .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
                             }
                             .buttonStyle(.plain)
-                            .help(extra.title)
+                            .accessibilityLabel(extra.label)
+                            .help(extra.label)
                         }
                     }
                 }

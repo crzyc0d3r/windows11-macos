@@ -5,10 +5,12 @@ import CoreWLAN
 import Foundation
 import IOKit.ps
 import Observation
+import Win11ShellCore
 
 // Dynamic brightness lookup via private DisplayServices framework (fails gracefully if unavailable)
 private typealias DisplayServicesGetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
 private typealias DisplayServicesSetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+private typealias DisplayServicesCanChangeBrightnessFn = @convention(c) (CGDirectDisplayID) -> Bool
 
 public struct BatteryStatus: Equatable, Sendable {
     public let percentage: Int
@@ -28,8 +30,8 @@ public struct SystemStats: Equatable, Sendable {
 public final class SystemControlsBridge {
     public var volume: Double = 0.5
     public var isMuted: Bool = false
-    public var brightness: Double = 0.7
-    public var hasBrightnessControl: Bool = false
+    public private(set) var brightness: DisplayBrightness?
+    public private(set) var brightnessDisplayName = ""
     public var wifiOn: Bool = false
     public var wifiSSID: String = "Disconnected"
     public var bluetoothOn: Bool = false
@@ -46,6 +48,9 @@ public final class SystemControlsBridge {
     private let displayServicesHandle: UnsafeMutableRawPointer?
     private let getBrightnessFn: DisplayServicesGetBrightnessFn?
     private let setBrightnessFn: DisplayServicesSetBrightnessFn?
+    private let canChangeBrightnessFn: DisplayServicesCanChangeBrightnessFn?
+    private var brightnessDisplayID: CGDirectDisplayID?
+    private var failedBrightnessWrite = false
     private var isRefreshingBluetooth = false
     private var lastBluetoothCheck: Date = .distantPast
 
@@ -53,6 +58,8 @@ public final class SystemControlsBridge {
         let path = "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices"
         let handle = dlopen(path, RTLD_LAZY)
         self.displayServicesHandle = handle
+        self.canChangeBrightnessFn = handle.flatMap { dlsym($0, "DisplayServicesCanChangeBrightness") }
+            .map { unsafeBitCast($0, to: DisplayServicesCanChangeBrightnessFn.self) }
         if let handle {
             if let sym = dlsym(handle, "DisplayServicesGetBrightness") {
                 self.getBrightnessFn = unsafeBitCast(sym, to: DisplayServicesGetBrightnessFn.self)
@@ -167,24 +174,46 @@ public final class SystemControlsBridge {
 
     // MARK: - Brightness
 
+    func selectBrightnessScreen(_ screen: NSScreen) {
+        brightnessDisplayID = screen.brightnessDisplayID
+        brightnessDisplayName = screen.localizedName
+        failedBrightnessWrite = false
+    }
+
     public func refreshBrightness() {
-        guard let fn = getBrightnessFn else {
-            hasBrightnessControl = false
+        guard let id = brightnessDisplayID, NSScreen.screens.contains(where: { $0.brightnessDisplayID == id }) else {
+            brightness = nil
             return
         }
-        var value: Float = 0.7
-        if fn(CGMainDisplayID(), &value) == 0 {
-            hasBrightnessControl = true
-            brightness = Double(max(0, min(1, value)))
-        } else {
-            hasBrightnessControl = false
-        }
+        let canWrite = !failedBrightnessWrite && setBrightnessFn != nil
+            && (canChangeBrightnessFn?(id) ?? (CGDisplayIsBuiltin(id) != 0))
+        var value: Float = .nan
+        let read = canWrite && getBrightnessFn?(id, &value) == 0
+        brightness = DisplayBrightness(
+            canWrite: canWrite, hardwareLevel: read ? Double(value) : nil,
+            softwareLevel: DisplayDimmingController.shared.level(for: id)
+        )
     }
 
     public func setBrightness(_ newValue: Double) {
-        let clamped = Float(max(0.05, min(1, newValue)))
-        brightness = Double(clamped)
-        _ = setBrightnessFn?(CGMainDisplayID(), clamped)
+        guard let current = brightness, newValue.isFinite, let id = brightnessDisplayID,
+              let screen = NSScreen.screens.first(where: { $0.brightnessDisplayID == id }) else {
+            refreshBrightness()
+            return
+        }
+        let level = max(current.range.lowerBound, min(current.range.upperBound, newValue))
+        if !current.usesSoftwareDimming {
+            if setBrightnessFn?(id, Float(level)) == 0 {
+                brightness = DisplayBrightness(canWrite: true, hardwareLevel: level)
+                return
+            }
+            // Keep the rest of this gesture in software even if the monitor
+            // initially advertised support and then rejected the write.
+            failedBrightnessWrite = true
+        }
+        let dimmed = DisplayBrightness(canWrite: false, hardwareLevel: nil, softwareLevel: level)
+        DisplayDimmingController.shared.setLevel(dimmed.level, on: screen)
+        brightness = dimmed
     }
 
     // MARK: - Wi-Fi & Bluetooth (TCC-safe, external CLI lookup)

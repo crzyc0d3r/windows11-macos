@@ -134,10 +134,8 @@ public struct ThisPCView: View {
             .padding(20)
         }
         .background(theme.palette.contentCanvas)
-        .overlay {
-            RightClickHandlerOverlay {
-                store.showContextMenu(for: .background(.thisPC))
-            }
+        .onCanvasRightClick {
+            store.showContextMenu(for: .background(.thisPC))
         }
     }
 

@@ -97,10 +97,10 @@ public struct FluentPalette: Sendable {
         return FluentPalette(
             mica: Color(fluentHex: 0x181818),
             micaAlt: Color(fluentHex: 0x0A0A0A),
-            commandBar: Color(fluentHex: 0x202020),
-            navPane: Color(fluentHex: 0x1F1F1F),
+            commandBar: Color(fluentHex: 0x191919),
+            navPane: Color(fluentHex: 0x191919),
             contentCanvas: Color(fluentHex: 0x191919),
-            statusBar: Color(fluentHex: 0x1C1C1C),
+            statusBar: Color(fluentHex: 0x1E1E1E),
             cardSurface: Color(fluentHex: 0x2C2C2C),
             elevatedFlyout: Color(fluentHex: 0x2C2C2C),
             borderSubtle: Color.white.opacity(0.08),
@@ -141,9 +141,9 @@ public extension FluentPalette {
         hoverFill.opacity(1.5)
     }
 
-    /// Active tab & address row surface color (`#F3F3F3` Light / `#2C2C2C` Dark).
+    /// Active tab & address row surface color (`#F3F3F3` Light / `#202020` Dark).
     func activeTabSurface(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark ? Color(fluentHex: 0x2C2C2C) : Color(fluentHex: 0xF3F3F3)
+        colorScheme == .dark ? Color(fluentHex: 0x202020) : Color(fluentHex: 0xF3F3F3)
     }
 
     /// Translucent Mica Alt tab bar overlay (`#E8E8E8` 82% Light / `#181818` 88% Dark).
@@ -163,9 +163,9 @@ public extension FluentPalette {
         colorScheme == .dark ? Color(fluentHex: 0x60CDFF) : Color(fluentHex: 0x0067C0)
     }
 
-    /// Subtle input control fill (`#FFFFFF` Light / `#272727` Dark).
+    /// Subtle input control fill (`#FFFFFF` Light / `#2B2B2B` Dark).
     func inputFill(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark ? Color(fluentHex: 0x272727) : Color(fluentHex: 0xFFFFFF)
+        colorScheme == .dark ? Color(fluentHex: 0x2B2B2B) : Color(fluentHex: 0xFFFFFF)
     }
 }
 

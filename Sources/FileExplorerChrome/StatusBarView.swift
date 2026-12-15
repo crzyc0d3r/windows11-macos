@@ -2,73 +2,52 @@ import FileExplorerCore
 import FileExplorerDesign
 import SwiftUI
 
-/// Bottom Windows 11 24H2 Status Bar (~28px tall) showing item/selection counts,
-/// active background operations, and quick Details / Large thumbnails toggles.
+/// The Explorer footer keeps counts and progress on the left and the two
+/// view shortcuts flush with the lower-right corner.
 public struct StatusBarView: View {
     public let store: ExplorerStore
 
     @Environment(\.fluentTheme) private var theme
-
-    private let barHeight: CGFloat = 28
 
     public init(store: ExplorerStore) {
         self.store = store
     }
 
     public var body: some View {
-        HStack(spacing: 10) {
-            leftSummary
-                .layoutPriority(1)
-            Spacer(minLength: 8)
-            rightQuickViewToggles
-                .fixedSize(horizontal: true, vertical: false)
-        }
-        .padding(.horizontal, 12)
-        .frame(height: barHeight)
-        .background(theme.palette.statusBar)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(theme.palette.borderSubtle)
-                .frame(height: 1)
-        }
-    }
-
-    // MARK: - Left Item & Selection Summary
-
-    private var leftSummary: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Text(itemCountText)
-                .font(.system(size: 11.5))
-                .foregroundStyle(theme.palette.textSecondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+            separator
 
             if !store.selectedItems.isEmpty {
-                separator
-
                 Text(selectionSummaryText)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(theme.palette.textPrimary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                separator
             }
 
             if let activeOp = store.activeOperations.first {
-                separator
+                ProgressView(value: activeOp.fractionCompleted)
+                    .progressViewStyle(.linear)
+                    .frame(width: 64)
+                    .tint(theme.palette.accentBlue)
+                Text(operationSummaryText(activeOp))
+                    .foregroundStyle(theme.palette.textSecondary)
+            }
 
-                HStack(spacing: 6) {
-                    ProgressView(value: activeOp.fractionCompleted)
-                        .progressViewStyle(.linear)
-                        .frame(width: 64)
-                        .tint(theme.palette.accentBlue)
+            Spacer(minLength: 0)
 
-                    Text(operationSummaryText(activeOp))
-                        .font(.system(size: 11))
-                        .foregroundStyle(theme.palette.textSecondary)
-                        .lineLimit(1)
+            if store.activeTab.location.supportsFolderLayout {
+                HStack(spacing: 0) {
+                    StatusViewButton(mode: .details, title: "Details view", store: store)
+                    StatusViewButton(mode: .largeIcons, title: "Large icons", store: store)
                 }
             }
         }
+        .font(.system(size: 11.5))
+        .foregroundStyle(theme.palette.textPrimary)
+        .lineLimit(1)
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .frame(height: 24)
+        .background(theme.palette.statusBar)
     }
 
     private var itemCountText: String {
@@ -78,22 +57,20 @@ public struct StatusBarView: View {
 
     private var displayedItemCount: Int {
         switch store.activeTab.location {
-        case .thisPC:
-            return store.volumes.count
-        default:
-            return store.currentItems.count
+        case .thisPC: return store.volumes.count
+        case .network: return store.volumes.filter { $0.volumeKind == .networkDrive }.count
+        default: return store.currentItems.count
         }
     }
 
     private var selectionSummaryText: String {
         let selected = store.selectedItems
         let countLabel = selected.count == 1 ? "1 item selected" : "\(selected.count) items selected"
-        let fileSizeSum = selected.filter { !$0.isDirectory }.reduce(Int64(0)) { $0 + $1.size }
-        if fileSizeSum > 0 || selected.contains(where: { !$0.isDirectory }) {
-            let formatted = ByteCountFormatter.string(fromByteCount: fileSizeSum, countStyle: .file)
-            return "\(countLabel)  \(formatted)"
-        }
-        return countLabel
+        let files = selected.filter { !$0.isDirectory }
+        guard !files.isEmpty else { return countLabel }
+        let totalSize = files.reduce(Int64(0)) { $0 + $1.size }
+        let formatted = ByteCountFormatter.string(fromByteCount: totalSize, countStyle: .file)
+        return "\(countLabel)  \(formatted)"
     }
 
     private func operationSummaryText(_ op: FileOperationProgress) -> String {
@@ -105,35 +82,47 @@ public struct StatusBarView: View {
 
     private var separator: some View {
         Rectangle()
-            .fill(theme.palette.borderSubtle)
+            .fill(theme.palette.textPrimary.opacity(0.65))
             .frame(width: 1, height: 12)
     }
+}
 
-    // MARK: - Right Quick View Toggles
+private struct StatusViewButton: View {
+    let mode: ViewMode
+    let title: String
+    let store: ExplorerStore
 
-    private var rightQuickViewToggles: some View {
-        HStack(spacing: 2) {
-            ChromeIconButton(
-                systemName: ViewMode.details.iconSystemName,
-                size: 22,
-                iconSize: 11.5,
-                isEnabled: true,
-                isActive: store.activeTab.viewMode == .details,
-                tooltip: "Details view"
-            ) {
-                store.setViewMode(.details)
-            }
+    @Environment(\.fluentTheme) private var theme
+    @State private var hovered = false
 
-            ChromeIconButton(
-                systemName: ViewMode.largeIcons.iconSystemName,
-                size: 22,
-                iconSize: 11.5,
-                isEnabled: true,
-                isActive: store.activeTab.viewMode == .largeIcons,
-                tooltip: "Large icons"
-            ) {
-                store.setViewMode(.largeIcons)
-            }
+    var body: some View {
+        let active = store.activeTab.viewMode == mode
+        Button {
+            store.setViewMode(mode)
+        } label: {
+            RoundedRectangle(cornerRadius: 1.5)
+                .strokeBorder(lineWidth: 1)
+                .frame(width: 16, height: 16)
+                .overlay {
+                    if mode == .details {
+                        VStack(spacing: 2) {
+                            ForEach(0..<4, id: \.self) { _ in
+                                Rectangle().frame(width: 12, height: 1)
+                            }
+                        }
+                    } else {
+                        Rectangle().frame(width: 10, height: 8)
+                    }
+                }
+                .foregroundStyle(theme.palette.textPrimary.opacity(active || hovered ? 1 : 0.75))
+                .frame(width: 24, height: 24)
+                .background(hovered ? theme.palette.hoverFill : .clear)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .onHover { hovered = $0 }
     }
 }

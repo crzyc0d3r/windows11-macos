@@ -15,6 +15,7 @@ let package = Package(
         .library(name: "FileExplorerInspector", targets: ["FileExplorerInspector"]),
         .executable(name: "FileExplorerApp", targets: ["FileExplorerApp"])
     ],
+    dependencies: [.package(path: "Win11Shell")],
     targets: [
         .target(
             name: "FileExplorerCore",
@@ -26,7 +27,11 @@ let package = Package(
         ),
         .target(
             name: "FileExplorerChrome",
-            dependencies: ["FileExplorerCore", "FileExplorerDesign"]
+            dependencies: [
+                "FileExplorerCore", "FileExplorerDesign",
+                .product(name: "Win11ShellCore", package: "Win11Shell"),
+                .product(name: "Win11ShellUI", package: "Win11Shell")
+            ]
         ),
         .target(
             name: "FileExplorerViews",
@@ -49,6 +54,14 @@ let package = Package(
         .testTarget(
             name: "FileExplorerCoreTests",
             dependencies: ["FileExplorerCore"]
+        ),
+        .testTarget(
+            name: "FileExplorerChromeTests",
+            dependencies: ["FileExplorerChrome"]
+        ),
+        .testTarget(
+            name: "FileExplorerMenuTests",
+            dependencies: ["FileExplorerCore", "FileExplorerInspector"]
         )
     ]
 )
