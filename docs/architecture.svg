@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="848" height="670" viewBox="0 0 848 670" role="img" aria-labelledby="title description">
+  <title id="title">Windows 11 for macOS workflow from Native macOS desktop to Restore saved macOS settings</title>
+  <desc id="description">Native macOS desktop → Snapshot desktop settings (./up). Snapshot desktop settings → Enable the custom shell. Enable the custom shell → Win11Shell.app Desktop and taskbar. Enable the custom shell → FileExplorer.app File browsing. Enable the custom shell → Keyboard mappings and window switching. Win11Shell.app Desktop and taskbar → Restore saved macOS settings (./down). FileExplorer.app File browsing → Restore saved macOS settings (./down). Keyboard mappings and window switching → Restore saved macOS settings (./down).</desc>
+  <style>
+    svg{--bg:#f8fafc;--outline:#c8d7e6;--surface:#fff;--ink:#102947;--soft:#38516c;--border:#a4b9cf;--inverted:#fff;--slate:#526e8a;--cluster:#eef3f9;--tile:#fff}
+    .blue{color:#255cbd}.green{color:#007569}.violet{color:#6747b3}.amber{color:#aa4d11}.red{color:#af3947}.ink{color:var(--ink)}.gray{color:var(--slate)}
+    .page{fill:var(--bg);stroke:var(--outline);stroke-width:1.8}.panel{fill:var(--cluster);stroke:var(--border);stroke-width:1.5;stroke-dasharray:6 5}
+    .node{fill:var(--surface);stroke:currentColor;stroke-opacity:.62;stroke-width:1.8}
+    text{font-family:"Segoe UI","Helvetica Neue",Arial,sans-serif;text-anchor:middle;font-size:18px;font-weight:600;fill:var(--ink)}
+    .sub{font-size:17px;font-weight:400;fill:var(--soft)}.head{font-size:17px;fill:var(--soft)}.badge{font-size:16px;fill:currentColor}
+    .edge,.glyph{stroke:currentColor;stroke-width:2.65;fill:none;stroke-linecap:round;stroke-linejoin:round}
+    .dash{stroke-dasharray:7 6}.edge-bg{stroke:var(--bg);stroke-width:6;fill:none}.arrow{fill:currentColor;stroke:currentColor;stroke-width:1;stroke-linejoin:round}
+    .well{fill:currentColor;fill-opacity:.10}.pill{fill:var(--tile);stroke:currentColor;stroke-opacity:.36;stroke-width:1.2}
+    .ink .node{fill:var(--ink);stroke:var(--ink)}.ink text{fill:var(--inverted)}.ink use{color:var(--inverted)}.ink .well{fill:var(--inverted);fill-opacity:.15}
+    @media(prefers-color-scheme:dark){
+      svg{--bg:#0e1928;--outline:#344862;--surface:#1a2b41;--ink:#e2efff;--soft:#c4d4e9;--border:#526b88;--inverted:#10213a;--slate:#a3bad2;--cluster:#132235;--tile:#14243a}
+      .blue{color:#94baff}.green{color:#64dfc6}.violet{color:#c4adff}.amber{color:#ffbc7f}.red{color:#ff9eac}
+    }
+  </style>
+  <defs>
+    <g id="i-db" class="glyph"><ellipse cx="24" cy="10" rx="17" ry="6"/><path d="M7 10v28c0 8 34 8 34 0V10M7 24c0 8 34 8 34 0"/></g>
+    <g id="i-doc" class="glyph"><path d="M10 4h19l9 9v31H10zM28 4v11h10M16 22h15M16 29h15M16 36h9"/></g>
+    <g id="i-eye" class="glyph"><path d="M2 24Q24-8 46 24 24 56 2 24Z"/><circle cx="24" cy="24" r="8"/></g>
+    <g id="i-file" class="glyph"><path d="M4 10h16l5 6h19v25H4ZM4 22h40M12 31h13"/></g>
+    <g id="i-send" class="glyph"><path d="M3 20 44 5 30 44l-9-16ZM21 28 44 5M21 28l-4 12 9-5"/></g>
+    <g id="i-stack" class="glyph"><path d="M3 14 24 4l21 10-21 10ZM3 24l21 10 21-10M3 34l21 10 21-10"/></g>
+  </defs>
+  <rect x="1" y="1" width="846" height="668" rx="22" class="page"/>
+  <g transform="translate(26 26)">
+    <g class="gray"><path d="M390.5,68.29 C390.5,88.61 390.5,114.92 390.5,137.41" class="edge-bg"/><path d="M390.5,68.29 C390.5,88.61 390.5,114.92 390.5,137.41" class="edge"/><polygon class="arrow" points="394.11,137.31 390.5,147.61 386.9,137.31"/></g>
+    <g class="gray"><path d="M390.5,220.29 C390.5,230.43 390.5,241.78 390.5,252.66" class="edge-bg"/><path d="M390.5,220.29 C390.5,230.43 390.5,241.78 390.5,252.66" class="edge"/><polygon class="arrow" points="394.11,252.32 390.5,262.62 386.9,252.32"/></g>
+    <g class="gray"><path d="M315.49,335.37 C287.06,348.01 254.28,362.6 224.14,376.01" class="edge-bg"/><path d="M315.49,335.37 C287.06,348.01 254.28,362.6 224.14,376.01" class="edge"/><polygon class="arrow" points="225.87,379.18 214.99,380.07 222.94,372.59"/></g>
+    <g class="gray"><path d="M390.5,335.21 C390.5,345.26 390.5,356.55 390.5,367.5" class="edge-bg"/><path d="M390.5,335.21 C390.5,345.26 390.5,356.55 390.5,367.5" class="edge"/><polygon class="arrow" points="394.11,367.34 390.5,377.64 386.9,367.34"/></g>
+    <g class="gray"><path d="M467.51,335.37 C496.83,348.07 530.65,362.73 561.71,376.19" class="edge-bg"/><path d="M467.51,335.37 C496.83,348.07 530.65,362.73 561.71,376.19" class="edge"/><polygon class="arrow" points="562.74,372.7 570.76,380.11 559.88,379.32"/></g>
+    <g class="gray"><path d="M189.83,458.44 C227.68,481.18 276.23,510.35 316.1,534.3" class="edge-bg"/><path d="M189.83,458.44 C227.68,481.18 276.23,510.35 316.1,534.3" class="edge"/><polygon class="arrow" points="317.82,531.13 324.79,539.52 314.11,537.31"/></g>
+    <g class="gray"><path d="M390.5,458.44 C390.5,479.03 390.5,504.88 390.5,527.35" class="edge-bg"/><path d="M390.5,458.44 C390.5,479.03 390.5,504.88 390.5,527.35" class="edge"/><polygon class="arrow" points="394.11,527.31 390.5,537.61 386.9,527.31"/></g>
+    <g class="gray"><path d="M596.51,458.44 C557.57,481.23 507.6,510.48 466.62,534.45" class="edge-bg"/><path d="M596.51,458.44 C557.57,481.23 507.6,510.48 466.62,534.45" class="edge"/><polygon class="arrow" points="468.6,537.47 457.89,539.56 464.96,531.25"/></g>
+    <g class="ink"><rect class="node" x="253.5" y="0" width="274" height="68" rx="14"/><circle class="well" cx="284.5" cy="34" r="20"/><use xlink:href="#i-doc" transform="translate(271.3,20.8) scale(.55)"/><text x="411.5" y="40" class="main">Native macOS desktop</text></g>
+    <g class="green"><rect class="node" x="238" y="152" width="305" height="68" rx="14"/><circle class="well" cx="269" cy="186" r="20"/><use xlink:href="#i-db" transform="translate(255.8,172.8) scale(.55)"/><text x="411.5" y="192" class="main">Snapshot desktop settings</text></g>
+    <g class="blue"><rect class="node" x="250" y="267" width="281" height="68" rx="14"/><circle class="well" cx="281" cy="301" r="20"/><use xlink:href="#i-stack" transform="translate(267.8,287.8) scale(.55)"/><text x="411.5" y="307" class="main">Enable the custom shell</text></g>
+    <g class="blue"><rect class="node" x="0" y="382" width="255" height="76" rx="14"/><circle class="well" cx="31" cy="420" r="20"/><use xlink:href="#i-send" transform="translate(17.8,406.8) scale(.55)"/><text x="148.5" y="414.5" class="main">Win11Shell.app</text><text x="148.5" y="437.5" class="sub">Desktop and taskbar</text></g>
+    <g class="blue"><rect class="node" x="282.5" y="382" width="216" height="76" rx="14"/><circle class="well" cx="313.5" cy="420" r="20"/><use xlink:href="#i-file" transform="translate(300.3,406.8) scale(.55)"/><text x="411.5" y="414.5" class="main">FileExplorer.app</text><text x="411.5" y="437.5" class="sub">File browsing</text></g>
+    <g class="blue"><rect class="node" x="525.5" y="382" width="270" height="76" rx="14"/><circle class="well" cx="556.5" cy="420" r="20"/><use xlink:href="#i-eye" transform="translate(543.3,406.8) scale(.55)"/><text x="681.5" y="414.5" class="main">Keyboard mappings</text><text x="681.5" y="437.5" class="sub">and window switching</text></g>
+    <g class="ink"><rect class="node" x="259" y="542" width="263" height="76" rx="14"/><circle class="well" cx="290" cy="580" r="20"/><use xlink:href="#i-db" transform="translate(276.8,566.8) scale(.55)"/><text x="411.5" y="574.5" class="main">Restore saved macOS</text><text x="411.5" y="597.5" class="main">settings</text></g>
+    <g class="gray"><rect class="pill" x="394.5" y="95" width="54" height="30" rx="10"/><text x="421.5" y="115.6" class="badge">./up</text></g>
+    <g class="gray"><rect class="pill" x="294.29" y="485" width="77" height="30" rx="10"/><text x="332.79" y="505.6" class="badge">./down</text></g>
+    <g class="gray"><rect class="pill" x="394.5" y="485" width="77" height="30" rx="10"/><text x="433" y="505.6" class="badge">./down</text></g>
+    <g class="gray"><rect class="pill" x="561.62" y="485" width="77" height="30" rx="10"/><text x="600.12" y="505.6" class="badge">./down</text></g>
+  </g>
+</svg>
