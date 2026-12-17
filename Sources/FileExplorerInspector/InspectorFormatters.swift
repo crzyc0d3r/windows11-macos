@@ -203,11 +203,12 @@ struct EnrichedInspectorInfo: Sendable, Hashable {
 enum InspectorMetadataLoader {
     @MainActor
     static func load(for item: FileItem, store: ExplorerStore) async -> EnrichedInspectorInfo {
-        let baseMeta = await store.loadMetadata(for: item.url)
         let url = item.url
-        let isSnapshot = store.snapshotMode
-
-        if isSnapshot || !FileManager.default.fileExists(atPath: url.path) {
+        guard store.snapshotMode || (url.isFileURL && FileManager.default.fileExists(atPath: url.path)) else {
+            return EnrichedInspectorInfo(metadata: FileMetadata(item: item))
+        }
+        let baseMeta = await store.loadMetadata(for: url)
+        if store.snapshotMode {
             let fallbackMeta = baseMeta ?? FileMetadata(item: item)
             let sampleAuthor = item.kind == .pdf ? "Product Architecture Team" : nil
             return EnrichedInspectorInfo(
@@ -325,7 +326,9 @@ enum InspectorMetadataLoader {
         }
 
         let merged = FileMetadata(
-            item: item,
+            // A Recent entry only has a name, kind and access date. Retain the
+            // actual file information retrieved by the metadata service.
+            item: existing?.item ?? item,
             dimensions: dimensions,
             exifSummary: exifSummary,
             mediaDuration: existing?.mediaDuration,

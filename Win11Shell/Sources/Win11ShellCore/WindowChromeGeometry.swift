@@ -107,6 +107,45 @@ public enum WindowChromeGeometry {
         return (docked ? visibleTop : visibleTop - barHeight, docked)
     }
 
+    /// Reserve only the part of the caption that protrudes above the native window.
+    public static func reservedBarHeight(_ height: CGFloat, replacing titleHeight: CGFloat) -> CGFloat {
+        max(0, height - max(0, titleHeight))
+    }
+
+    /// Only a separate, full-width caption can occupy the reserved menu strip
+    /// on a flat display. The application's own frame stays below that strip.
+    package static func maximizedCaptionHeight(
+        screen: CGRect, workFrame: CGRect, safeTop: CGFloat, externalBarHeight: CGFloat
+    ) -> CGFloat {
+        guard safeTop <= 1, externalBarHeight > 0 else { return 0 }
+        return max(externalBarHeight, screen.maxY - workFrame.maxY)
+    }
+
+    private static func matchesMaximizedFrame(
+        _ window: CGRect, on screen: CGRect, captionHeight: CGFloat, taskbarHeight: CGFloat
+    ) -> Bool {
+        guard captionHeight > 0 else { return false }
+        return abs(window.minX - screen.minX) < 12 && abs(window.maxX - screen.maxX) < 12
+            && abs(window.maxY - (screen.maxY - captionHeight)) < 12
+            && abs(window.height - (screen.height - captionHeight - taskbarHeight)) < 24
+    }
+
+    /// The stationary cover must reach past the antialiased frame and shadow.
+    /// Restrict each crop to its own display, including staggered monitors.
+    package static func dragBackdrop(source: CGRect, display: CGRect) -> CGRect? {
+        guard !source.intersection(display).isEmpty else { return nil }
+        return source.insetBy(dx: -64, dy: -80).intersection(display)
+    }
+
+    /// Keep the original grip when a maximized window is pulled down, including
+    /// off-center grabs and a caption partially inside the native window.
+    public static func restoredGrip(
+        at mouse: CGPoint, window: CGRect, captionTop: CGFloat, restoredWidth: CGFloat, reservedHeight: CGFloat
+    ) -> CGPoint {
+        let fraction = min(1, max(0, (mouse.x - window.minX) / max(1, window.width)))
+        return CGPoint(x: restoredWidth * fraction, y: mouse.y - captionTop - reservedHeight)
+    }
+
     /// Computes the Cocoa frame and notch-docking geometry for the window's chrome bar.
     public static func dockedBarLayout(
         forAXWindowFrame axWindowFrame: CGRect,
@@ -117,7 +156,9 @@ public enum WindowChromeGeometry {
         auxiliaryTopLeftWidth: CGFloat,
         auxiliaryTopRightWidth: CGFloat,
         barHeight: CGFloat,
-        taskbarHeight: CGFloat
+        taskbarHeight: CGFloat,
+        replacingTitleHeight: CGFloat = 0,
+        maximizedCaptionHeight: CGFloat = 0
     ) -> DockedBarLayout? {
         guard axWindowFrame.width >= 220, axWindowFrame.height >= 100 else {
             return nil
@@ -125,6 +166,15 @@ public enum WindowChromeGeometry {
 
         let cocoaWindow = axRectToCocoa(axWindowFrame, primaryScreenHeight: primaryScreenHeight)
         guard !isFullscreenWindow(cocoaWindow, on: screenFrameCocoa) else { return nil }
+
+        if matchesMaximizedFrame(cocoaWindow, on: screenFrameCocoa,
+                                 captionHeight: maximizedCaptionHeight, taskbarHeight: taskbarHeight) {
+            return DockedBarLayout(
+                frameCocoa: CGRect(x: screenFrameCocoa.minX, y: cocoaWindow.maxY,
+                                   width: screenFrameCocoa.width, height: screenFrameCocoa.maxY - cocoaWindow.maxY),
+                isNotchDocked: false, leftNotchWidth: 0, notchWidth: 0, rightNotchWidth: 0
+            )
+        }
 
         let top = windowTopLimit(
             for: cocoaWindow, on: screenFrameCocoa, visibleFrame: visibleFrameCocoa,
@@ -147,7 +197,8 @@ public enum WindowChromeGeometry {
             )
         }
 
-        let barBottom = min(cocoaWindow.maxY, top.maxY)
+        let protrusion = reservedBarHeight(barHeight, replacing: replacingTitleHeight)
+        let barBottom = min(cocoaWindow.maxY + protrusion - barHeight, top.maxY)
         let visibleWindow = screenFrameCocoa.intersection(cocoaWindow)
         guard visibleWindow.width >= 220, visibleWindow.height > 0,
               barBottom >= screenFrameCocoa.minY + taskbarHeight,
@@ -242,8 +293,18 @@ public enum WindowChromeGeometry {
         primaryScreenHeight: CGFloat,
         barHeight: CGFloat,
         taskbarHeight: CGFloat,
-        safeAreaTopInset: CGFloat = 0
+        safeAreaTopInset: CGFloat = 0,
+        maximizedCaptionHeight: CGFloat = 0
     ) -> CGRect {
+        if zone == .maximized && maximizedCaptionHeight > 0 {
+            // The external caption now fills the existing menu reservation.
+            // Do not subtract a second row, even for a replaceable native title.
+            return maximizedAXFrame(
+                forScreenFrameCocoa: screenFrameCocoa, visibleFrameCocoa: screenFrameCocoa,
+                primaryScreenHeight: primaryScreenHeight, barHeight: maximizedCaptionHeight,
+                taskbarHeight: taskbarHeight
+            )
+        }
         // Only a full-width maximized caption fits around the notch. macOS can
         // report the entire screen as visible while the menu bar is hidden.
         let maxInsetForZone: CGFloat = zone == .maximized ? safeAreaTopInset : 0
@@ -259,6 +320,25 @@ public enum WindowChromeGeometry {
         )
 
         return snapRect(for: zone, withinAXFrame: fullMaxAX)
+    }
+
+    /// The snap outline encloses both the destination window and its replacement caption.
+    public static func snapOutlineFrame(
+        forAXWindowFrame target: CGRect, primaryScreenHeight: CGFloat,
+        screenFrameCocoa: CGRect, visibleFrameCocoa: CGRect,
+        safeAreaTopInset: CGFloat, barHeight: CGFloat, taskbarHeight: CGFloat,
+        maximizedCaptionHeight: CGFloat = 0
+    ) -> CGRect {
+        var frame = axRectToCocoa(target, primaryScreenHeight: primaryScreenHeight)
+        if barHeight > 0 || maximizedCaptionHeight > 0, let caption = dockedBarLayout(
+            forAXWindowFrame: target, primaryScreenHeight: primaryScreenHeight,
+            screenFrameCocoa: screenFrameCocoa, visibleFrameCocoa: visibleFrameCocoa,
+            safeAreaTopInset: safeAreaTopInset, auxiliaryTopLeftWidth: 0, auxiliaryTopRightWidth: 0,
+            barHeight: barHeight, taskbarHeight: taskbarHeight, maximizedCaptionHeight: maximizedCaptionHeight
+        ) {
+            frame = frame.union(caption.frameCocoa)
+        }
+        return frame.insetBy(dx: 6, dy: 6)
     }
 
     /// Local AppKit windows already know their usable area in Cocoa coordinates.
@@ -301,7 +381,8 @@ public enum WindowChromeGeometry {
         primaryScreenHeight: CGFloat,
         barHeight: CGFloat,
         taskbarHeight: CGFloat,
-        safeAreaTopInset: CGFloat = 0
+        safeAreaTopInset: CGFloat = 0,
+        maximizedCaptionHeight: CGFloat = 0
     ) -> CGRect? {
         guard axFrame.width >= 100, axFrame.height >= 100 else {
             return nil
@@ -311,6 +392,29 @@ public enum WindowChromeGeometry {
         guard !isFullscreenWindow(cocoa, on: screenFrameCocoa) else { return nil }
 
         let workMinY = screenFrameCocoa.minY + taskbarHeight
+        if maximizedCaptionHeight > 0 {
+            let top = screenFrameCocoa.maxY - maximizedCaptionHeight
+            let maximized = matchesMaximizedFrame(
+                cocoa, on: screenFrameCocoa, captionHeight: maximizedCaptionHeight, taskbarHeight: taskbarHeight
+            )
+            if maximized, cocoa.maxY <= top + 0.5, cocoa.minY >= workMinY - 0.5,
+               abs(cocoa.maxY - top) <= 1 {
+                return nil
+            }
+            // Migrate the old target, or bring a window intruding into the
+            // menu directly to its final position without a second resize.
+            let spansDesktop = abs(cocoa.minX - screenFrameCocoa.minX) <= 1
+                && abs(cocoa.maxX - screenFrameCocoa.maxX) <= 1
+                && abs(cocoa.minY - workMinY) <= 1
+            let oldTop = visibleFrameCocoa.maxY - barHeight
+            if maximized || (spansDesktop && (abs(cocoa.maxY - oldTop) <= 1 || cocoa.maxY > top)) {
+                return snapAXFrame(
+                    for: .maximized, screenFrameCocoa: screenFrameCocoa, visibleFrameCocoa: visibleFrameCocoa,
+                    primaryScreenHeight: primaryScreenHeight, barHeight: barHeight, taskbarHeight: taskbarHeight,
+                    maximizedCaptionHeight: maximizedCaptionHeight
+                )
+            }
+        }
         let workMaxY = windowTopLimit(
             for: cocoa, on: screenFrameCocoa, visibleFrame: visibleFrameCocoa,
             safeAreaTopInset: safeAreaTopInset, barHeight: barHeight
@@ -526,19 +630,22 @@ public enum WindowChromeGeometry {
         primaryScreenHeight: CGFloat,
         barHeight: CGFloat,
         taskbarHeight: CGFloat,
-        safeAreaTopInset: CGFloat = 0
+        safeAreaTopInset: CGFloat = 0,
+        maximizedCaptionHeight: CGFloat = 0
     ) -> Bool {
-        guard normalizedAXFrame(
+        guard let normalized = normalizedAXFrame(
             forAXWindowFrame: axFrame,
             screenFrameCocoa: screenFrameCocoa,
             visibleFrameCocoa: visibleFrameCocoa,
             primaryScreenHeight: primaryScreenHeight,
             barHeight: barHeight,
             taskbarHeight: taskbarHeight,
-            safeAreaTopInset: safeAreaTopInset
-        ) != nil else {
+            safeAreaTopInset: safeAreaTopInset,
+            maximizedCaptionHeight: maximizedCaptionHeight
+        ) else {
             return false
         }
+        if normalized.height > axFrame.height { return true }
 
         let cocoa = axRectToCocoa(axFrame, primaryScreenHeight: primaryScreenHeight)
         let workMinY = screenFrameCocoa.minY + taskbarHeight
@@ -708,7 +815,9 @@ public enum WindowChromeGeometry {
     }
 
     public static let topResizeOutset: CGFloat = 4
-    public static let nativeTopOverlap: CGFloat = 5
+    /// A transparent, non-resizing strip covers the native window's top
+    /// resize handles when the shell caption sits above the application.
+    public static let nativeTopOverlap: CGFloat = 8
 
     /// The tracking area extends just past the drawn edge, and ends over
     /// the native resize seam. It must not extend into an adjacent display.
@@ -722,6 +831,30 @@ public enum WindowChromeGeometry {
         let overlap = min(nativeTopOverlap, skirtHeight)
         return CGRect(x: barCocoa.minX - left, y: barCocoa.minY - overlap,
                       width: barCocoa.width + left + right, height: barCocoa.height + top + overlap)
+    }
+
+    /// AppKit uses rectangular cursor regions, while the corner handles are
+    /// stepped. Partition at the same boundaries and ask the click hit test
+    /// which cursor belongs in each cell. Coordinates start at the panel top.
+    package static func captionCursorRects(
+        bar: CGRect, bounds: CGRect, leftClipped: Bool, rightClipped: Bool
+    ) -> [(CGRect, WindowResizeEdge)] {
+        guard bar.width > 28, bar.height > 14 else { return [] }
+        let xs = [bounds.minX, bar.minX + 6, bar.minX + 14, bar.maxX - 14, bar.maxX - 6, bounds.maxX]
+        let ys = [bounds.minY, bar.minY + 6, bar.minY + 14, max(bar.minY + 14, bar.maxY - 5), bar.maxY]
+        var result: [(CGRect, WindowResizeEdge)] = []
+        for (x, right) in zip(xs, xs.dropFirst()) {
+            for (y, bottom) in zip(ys, ys.dropFirst()) where bottom > y {
+                let cell = CGRect(x: x, y: y, width: right - x, height: bottom - y).intersection(bounds)
+                guard !cell.isEmpty, let edge = windowResizeEdge(
+                    atAXPoint: CGPoint(x: cell.midX, y: cell.midY), combinedFrameAX: bar,
+                    titleBarHeight: bar.height, isLeftClipped: leftClipped,
+                    isRightClipped: rightClipped, isBottomClipped: true
+                ) else { continue }
+                result.append((cell, edge))
+            }
+        }
+        return result
     }
 
     /// Hit-tests the outer perimeter of `combinedFrameAX` (expanded outward by `outset` and
@@ -746,7 +879,10 @@ public enum WindowChromeGeometry {
         }
 
         let fromTop = pt.y - combinedFrameAX.minY
-        let inHeader = titleBarHeight > 0 && fromTop <= titleBarHeight + nativeTopOverlap
+        let inHeader = titleBarHeight > 0 && fromTop < titleBarHeight
+        if titleBarHeight > 0, fromTop >= titleBarHeight, fromTop < titleBarHeight + nativeTopOverlap {
+            return nil
+        }
         let outset = inHeader ? max(topResizeOutset, outset) : outset
         let leftOutset: CGFloat = isLeftClipped ? 0 : outset
         let rightOutset: CGFloat = isRightClipped ? 0 : outset
@@ -771,9 +907,9 @@ public enum WindowChromeGeometry {
         let inLeftCornerX = !isLeftClipped && pt.x <= combinedFrameAX.minX + cornerSize
         let inRightCornerX = !isRightClipped && pt.x >= combinedFrameAX.maxX - cornerSize
 
-        // Continue the diagonal handles down the two thin outside rails and
-        // around the inner curves. Keep the middle of the caption buttons free.
-        let nearSeam = inHeader && fromTop >= titleBarHeight - nativeTopOverlap
+        // The diagonal handles end at the bottom of the shell caption.
+        // The native top edge is an interior seam, never a second handle.
+        let nearSeam = inHeader && fromTop >= titleBarHeight - 5
         if (inTopCornerY || (!isTopClipped && inHeader && (nearLeft || nearSeam))) && inLeftCornerX {
             return .topLeft
         }

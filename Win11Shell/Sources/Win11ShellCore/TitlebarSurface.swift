@@ -36,6 +36,35 @@ public struct TitlebarSurface: Equatable, Sendable {
         return rect.isEmpty ? nil : rect
     }
 
+    /// A capture wholly inside the sidebar can return an opaque base color
+    /// instead of the glass composited against the desktop. Include the top
+    /// edge of the window and the caption, then read only the original ring.
+    package static func captureRect(window: CGRect, ring: CGRect, display: CGRect?) -> CGRect {
+        guard let display, display.contains(ring) else { return ring }
+        let corner = CGRect(x: window.minX, y: window.minY - 34,
+                            width: min(160, window.width), height: 92)
+        return corner.union(ring).integral.intersection(display)
+    }
+
+    package init?(capture image: CGImage, captureRect: CGRect, ring: CGRect,
+                  mask: CGRect, excluding occlusions: [CGRect] = []) {
+        guard !ring.isEmpty, captureRect.contains(ring) else { return nil }
+        let xScale = CGFloat(image.width) / captureRect.width
+        let yScale = CGFloat(image.height) / captureRect.height
+        let pixels = CGRect(x: (ring.minX - captureRect.minX) * xScale,
+                            y: (ring.minY - captureRect.minY) * yScale,
+                            width: ring.width * xScale, height: ring.height * yScale)
+        guard let crop = image.cropping(to: pixels) else { return nil }
+        self.init(image: crop, sampleRect: ring, mask: mask, excluding: occlusions)
+    }
+
+    /// System surfaces can report alpha 1 across transparent areas. Keep
+    /// them out of the capture so the ring measures the app below them.
+    /// Normal windows, floating panels and modal dialogs still occlude it.
+    package static func isDisplayOverlay(layer: Int) -> Bool {
+        layer >= Int(CGWindowLevelForKey(.dockWindow))
+    }
+
     public init?(image: CGImage, sampleRect: CGRect, mask: CGRect, excluding occlusions: [CGRect] = []) {
         let width = image.width, height = image.height
         guard width > 0, height > 0, !sampleRect.isEmpty, sampleRect.intersects(mask),
@@ -50,6 +79,7 @@ public struct TitlebarSurface: Equatable, Sendable {
         // differ across displays. Work with explicit sRGB, premultiplied RGBA.
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         var upper = [RGB](), lower = [RGB]()
+        var left = [RGB](), right = [RGB]()
         let intervals = 4
         var upperBins = Array(repeating: [RGB](), count: intervals + 1)
         var lowerBins = upperBins
@@ -73,6 +103,9 @@ public struct TitlebarSurface: Equatable, Sendable {
                 guard pixel[3] >= 250 else { continue }
                 let rgb = RGB(red: pixel[0], green: pixel[1], blue: pixel[2])
                 if atCenter { center.append(rgb); continue }
+                if side {
+                    if x < mask.minX { left.append(rgb) } else { right.append(rgb) }
+                }
                 let position = (x - mask.minX) / mask.width
                 let bin = max(0, min(intervals, Int((position * CGFloat(intervals)).rounded())))
                 if y < mask.midY {
@@ -92,8 +125,35 @@ public struct TitlebarSurface: Equatable, Sendable {
             return RGB(red: samples.map(\.red).sorted()[mid], green: samples.map(\.green).sorted()[mid],
                        blue: samples.map(\.blue).sorted()[mid])
         }
-        top = median(upper.isEmpty ? lower : upper)
-        bottom = lower.isEmpty ? top : median(lower)
+        let above = median(upper.isEmpty ? lower : upper)
+        let below = lower.isEmpty ? above : median(lower)
+        // A compact toolbar can put both horizontal sample strips outside
+        // its material. The sides are at the same height as the buttons.
+        // Require agreement so an adjacent glyph or rounded corner alone
+        // cannot change a light toolbar into a dark rectangle.
+        func sideTint(_ pixels: [RGB]) -> RGB? {
+            guard pixels.count >= 6 else { return nil }
+            let tint = median(pixels)
+            return pixels.filter { $0.distance(to: tint) <= 16 }.count * 3 >= pixels.count * 2 ? tint : nil
+        }
+        let a = sideTint(left), b = sideTint(right)
+        if let a, let b, a.distance(to: b) <= 16 {
+            let tint = a.mixed(with: b, fraction: 0.5)
+            top = above.distance(to: tint) > 32 ? tint : above
+            bottom = below.distance(to: tint) > 32 ? tint : below
+        } else if above.distance(to: below) > 48 {
+            // A single exposed side can disambiguate a hard boundary. If
+            // neither edge has support, keep the last known material.
+            let sides = [a, b].compactMap { $0 }
+            let matchesTop = sides.contains { $0.distance(to: above) <= 16 }
+            let matchesBottom = sides.contains { $0.distance(to: below) <= 16 }
+            guard matchesTop != matchesBottom else { return nil }
+            top = matchesTop ? above : below
+            bottom = top
+        } else {
+            top = above
+            bottom = below
+        }
         // Glass varies in two directions. Resolve five positions across each
         // edge, rejecting lettering, border highlights and the curved corner.
         func stops(_ bins: [[RGB]], baseline: RGB) -> [RGB] {

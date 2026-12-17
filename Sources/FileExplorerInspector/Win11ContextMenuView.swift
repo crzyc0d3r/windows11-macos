@@ -17,6 +17,7 @@ public struct Win11ContextMenuOverlay: View {
 
     private enum ContextSubmenu: Hashable {
         case openWith
+        case compress
         case viewMode
         case sortBy
         case groupBy
@@ -90,6 +91,43 @@ public struct Win11ContextMenuOverlay: View {
             case .sidebarItem(let url):
                 let resolved = InspectorFormatters.resolveItem(for: url, in: store)
                 itemMenuBody(items: [resolved], isSidebar: true)
+            case .thisPCItem(let destination):
+                menuRow(title: "Open", systemImage: "arrow.up.right.square", shortcut: "⏎") {
+                    store.navigate(to: destination)
+                    dismiss()
+                }
+                menuRow(title: "Open in new tab", systemImage: "plus.rectangle.on.rectangle") {
+                    store.newTab(at: destination)
+                    dismiss()
+                }
+                if let url = destination.urlIfFolder {
+                    let pinned = store.isPinned(url: url)
+                    menuRow(title: pinned ? "Unpin from Quick access" : "Pin to Quick access",
+                            systemImage: pinned ? "pin.slash" : "pin") {
+                        if pinned { store.unpinFolder(url: url) }
+                        else { store.pinFolder(url: url, title: destination.displayTitle) }
+                        dismiss()
+                    }
+                    menuRow(title: "Copy as path", systemImage: "link") {
+                        InspectorFormatters.copyPathsToPasteboard([url])
+                        dismiss()
+                    }
+                    menuRow(title: "Open in Terminal", systemImage: "terminal") {
+                        store.openInTerminal(at: url)
+                        dismiss()
+                    }
+                    if store.propertiesURL == url {
+                        menuRow(title: "Properties", systemImage: "info.circle") {
+                            store.showProperties(for: url)
+                            dismiss()
+                        }
+                    } else {
+                        menuRow(title: "Show details", systemImage: "sidebar.right") {
+                            if store.settings.rightPaneMode != .details { store.setRightPaneMode(.details) }
+                            dismiss()
+                        }
+                    }
+                }
             case .background(let location):
                 backgroundMenuBody(location: location)
             case .tab(let tabID):
@@ -214,10 +252,7 @@ public struct Win11ContextMenuOverlay: View {
 
             menuDivider()
 
-            menuRow(title: "Compress to ZIP file", systemImage: "doc.zipper") {
-                store.zipItems(urls: urls)
-                dismiss()
-            }
+            submenuRow(title: "Compress to", systemImage: "doc.zipper", submenu: .compress)
 
             if items.count == 1 && primary.kind == .archive {
                 menuRow(title: "Extract all...", systemImage: "archivebox") {
@@ -260,7 +295,8 @@ public struct Win11ContextMenuOverlay: View {
 
             if showMoreOptions {
                 menuDivider()
-                menuRow(title: "Duplicate", systemImage: "plus.square.on.square") {
+                menuRow(title: "Duplicate", systemImage: "plus.square.on.square",
+                        isEnabled: store.canModifyItems(urls: urls)) {
                     store.duplicateItems(urls: urls)
                     dismiss()
                 }
@@ -268,7 +304,8 @@ public struct Win11ContextMenuOverlay: View {
                     store.revealInFinder(primary.url)
                     dismiss()
                 }
-                menuRow(title: "Delete permanently", systemImage: "trash.slash", isDestructive: true) {
+                menuRow(title: "Delete permanently", systemImage: "trash.slash",
+                        isEnabled: store.canModifyItems(urls: urls), isDestructive: true) {
                     store.permanentDeleteItems(urls: urls)
                     dismiss()
                 }
@@ -278,11 +315,12 @@ public struct Win11ContextMenuOverlay: View {
 
     private func topActionIconBar(items: [FileItem], urls: [URL], isSidebar: Bool) -> some View {
         let primary = items[0]
+        let canModify = store.canModifyItems(urls: urls)
         let hasClipboard = store.clipboardPayload != nil
         let showPaste = hasClipboard && (primary.isDirectory && !primary.isPackage || store.activeTab.location.urlIfFolder != nil)
 
         return HStack(spacing: 2) {
-            actionIconTile(title: "Cut", systemImage: "scissors") {
+            actionIconTile(title: "Cut", systemImage: "scissors", isEnabled: canModify) {
                 store.cutItems(urls: urls)
                 dismiss()
             }
@@ -301,7 +339,7 @@ public struct Win11ContextMenuOverlay: View {
                 }
             }
             if !isSidebar && items.count == 1 && store.activeTab.location.supportsFolderLayout {
-                actionIconTile(title: "Rename", systemImage: "pencil") {
+                actionIconTile(title: "Rename", systemImage: "pencil", isEnabled: canModify) {
                     store.beginInlineRename(for: primary.url)
                     dismiss()
                 }
@@ -314,7 +352,7 @@ public struct Win11ContextMenuOverlay: View {
                 }
                 dismiss()
             }
-            actionIconTile(title: "Delete", systemImage: "trash", isDestructive: true) {
+            actionIconTile(title: "Delete", systemImage: "trash", isEnabled: canModify, isDestructive: true) {
                 store.deleteItems(urls: urls)
                 dismiss()
             }
@@ -421,6 +459,20 @@ public struct Win11ContextMenuOverlay: View {
                         .font(.system(size: 12.5))
                         .foregroundStyle(theme.palette.textSecondary)
                         .frame(height: 28)
+                }
+
+            case .compress:
+                let urls = compressionURLs(for: target)
+                ForEach(ArchiveFormat.allCases, id: \.self) { format in
+                    submenuCommand(title: format.displayTitle, systemImage: "doc.zipper") {
+                        store.compressItems(urls: urls, format: format)
+                        dismiss()
+                    }
+                }
+                menuDivider()
+                submenuCommand(title: "Additional options…", systemImage: "slider.horizontal.3") {
+                    store.showCompressionOptions(urls: urls)
+                    dismiss()
                 }
 
             case .viewMode:
@@ -595,6 +647,13 @@ public struct Win11ContextMenuOverlay: View {
             .overlay(theme.palette.borderSubtle)
             .padding(.horizontal, 10)
             .padding(.vertical, 3)
+    }
+
+    private func compressionURLs(for target: ContextMenuTarget) -> [URL] {
+        if case .selection(let items) = target {
+            return (items.isEmpty ? store.selectedItems : items).map(\.url)
+        }
+        return primaryItem(from: target).map { [$0.url] } ?? []
     }
 
     private func primaryItem(from target: ContextMenuTarget) -> FileItem? {

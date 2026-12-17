@@ -4,6 +4,17 @@ import Testing
 
 @Suite("Taskbar status items")
 struct TaskbarLayoutTests {
+    @Test("Recording controls stay inside the tray without covering apps")
+    func recordingControls() {
+        for width: CGFloat in [800, 1280, 1800, 3840] {
+            let layout = TaskbarLayout(width: width, alignment: .center, appCount: 35, extraCount: 28,
+                                       showsWidgets: true, showsPermissionWarning: true,
+                                       showsSpotlightShortcut: true, showsSnip: true)
+            let tray = 352 + 28 + TaskbarLayout.snipWidth + CGFloat(layout.visibleExtras) * TaskbarLayout.statusItemWidth
+            #expect(layout.appOrigin + layout.appWidth + tray <= width)
+        }
+    }
+
     @Test("The wide desktop displays all extras to the right of centered apps")
     func wide() {
         let layout = TaskbarLayout(width: 3840, alignment: .center, appCount: 15, extraCount: 24,

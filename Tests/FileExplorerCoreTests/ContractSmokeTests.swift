@@ -71,6 +71,9 @@ struct ContractSmokeTests {
         #expect(!store.pinnedFolders.isEmpty)
         #expect(store.sidebarTreeNodes.first?.isExpanded == false)
 
+        // Exercise file operations in the fixture folder. Home has its own
+        // selection of pins, favorites and recents, independent of this listing.
+        store.navigate(to: .folder(store.currentItems[0].url.deletingLastPathComponent()))
         let initialCount = store.currentItems.count
         store.newFolder(named: "Contracts Test")
         #expect(store.currentItems.count == initialCount + 1)

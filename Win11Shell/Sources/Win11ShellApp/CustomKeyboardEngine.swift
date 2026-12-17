@@ -23,6 +23,7 @@ public final class CustomKeyboardEngine {
 
     private let configProvider: @MainActor () -> Win11Config
     private var actionHandler: (@MainActor (ShellCommandAction) -> Void)?
+    var consumeCaptureEscape: (() -> Bool)?
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
 
@@ -169,6 +170,14 @@ public final class CustomKeyboardEngine {
 
         case .keyDown:
             soloWinDetector.cancel()
+
+            // A nonactivating snip must not send its cancellation keystroke
+            // (including repeats and the paired key-up) into the focused app.
+            if keyCode == Self.escapeKeyCode,
+               suppressedKeyDowns.contains(keyCode) || consumeCaptureEscape?() == true {
+                suppressedKeyDowns.insert(keyCode)
+                return .suppress
+            }
 
             let active = flags.intersection(Self.relevantMask)
             if isAltTabActive,

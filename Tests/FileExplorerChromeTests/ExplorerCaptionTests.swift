@@ -4,7 +4,7 @@ import Testing
 
 /// Exercise AppKit's real window configuration without bringing a window forward.
 @MainActor
-@Suite("Integrated Explorer caption")
+@Suite("Integrated Explorer caption", .serialized)
 struct ExplorerCaptionTests {
     private final class TestWindow: NSWindow {
         var receivedClose = false
@@ -12,6 +12,80 @@ struct ExplorerCaptionTests {
 
         override func close() { receivedClose = true }
         override func miniaturize(_ sender: Any?) { receivedMinimize = true }
+    }
+
+    /// Use the native minimize and restore path without activating the test
+    /// process or allowing AppKit to bring the fixture onto a display.
+    private final class OffscreenWindow: NSWindow {
+        override var canBecomeKey: Bool { false }
+        override var canBecomeMain: Bool { false }
+        override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+    }
+
+    @Test("The real caption minimizes and restores offscreen windows under the shell presentation policy")
+    func realMinimizeAndRestore() async throws {
+        let app = NSApplication.shared
+        let original = app.presentationOptions
+        let activation = app.activationPolicy()
+        app.setActivationPolicy(.accessory)
+        defer {
+            app.presentationOptions = original
+            app.setActivationPolicy(activation)
+        }
+        let hidden: NSApplication.PresentationOptions = [.hideDock, .hideMenuBar]
+        let autoHide: NSApplication.PresentationOptions = [.autoHideDock, .autoHideMenuBar]
+        let presentation = ExplorerWindowPresentation { true }
+        presentation.update()
+        #expect(app.presentationOptions.isSuperset(of: hidden))
+        func makeOffscreenWindow(_ controls: ExplorerWindowControls) -> NSWindow {
+            let left = NSScreen.screens.map { $0.frame.minX }.min() ?? 0
+            let window = OffscreenWindow(
+                contentRect: NSRect(x: left - 5000, y: -5000, width: 940, height: 600),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.animationBehavior = .none
+            let view = WindowConfiguratorNSView()
+            view.controls = controls
+            window.contentView = view
+            window.orderBack(nil)
+            return window
+        }
+        let first = ExplorerWindowControls(presentation: presentation)
+        let second = ExplorerWindowControls(presentation: presentation)
+        let a = makeOffscreenWindow(first)
+        let b = makeOffscreenWindow(second)
+        defer { a.close(); b.close() }
+        func wait(at location: SourceLocation = #_sourceLocation, for condition: () -> Bool) async throws {
+            let end = ContinuousClock.now.advanced(by: .seconds(2))
+            while !condition() && ContinuousClock.now < end { try await Task.sleep(for: .milliseconds(20)) }
+            try #require(condition(), sourceLocation: location)
+        }
+        try await wait { a.isVisible && b.isVisible }
+        first.minimize()
+        // A display change can trigger a refresh before willMiniaturize arrives.
+        presentation.update()
+        #expect(app.presentationOptions.isSuperset(of: autoHide))
+        try await wait { a.isMiniaturized && !a.isVisible }
+        #expect(!b.isMiniaturized && b.isVisible)
+        #expect(app.presentationOptions.isSuperset(of: autoHide))
+        second.minimize()
+        try await wait { b.isMiniaturized && !b.isVisible }
+        a.deminiaturize(nil)
+        try await wait { !a.isMiniaturized && a.isVisible }
+        #expect(app.presentationOptions.isSuperset(of: autoHide))
+        b.deminiaturize(nil)
+        try await wait { !b.isMiniaturized && b.isVisible && app.presentationOptions.isSuperset(of: hidden) }
+        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            #expect(a.standardWindowButton(button)?.isHidden == true)
+            #expect(b.standardWindowButton(button)?.isHidden == true)
+        }
+        first.minimize()
+        try await wait { a.isMiniaturized && !a.isVisible }
+        a.close()
+        try await wait { app.presentationOptions.isSuperset(of: hidden) }
+        #expect(!b.isMiniaturized && b.isVisible)
     }
 
     private func makeWindow(controls: ExplorerWindowControls?) throws -> TestWindow {

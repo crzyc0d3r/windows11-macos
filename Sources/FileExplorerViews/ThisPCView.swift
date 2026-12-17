@@ -7,60 +7,40 @@ public struct ThisPCView: View {
     public let store: ExplorerStore
 
     @Environment(\.fluentTheme) private var theme
+    @State private var paneWidth: CGFloat = 0
     @State private var isFoldersCollapsed = false
     @State private var isDrivesCollapsed = false
+    @State private var isDockerCollapsed = false
     @State private var isNetworkCollapsed = false
-    @State private var hoveredFolderID: String?
-    @State private var hoveredVolumeURL: URL?
-    @State private var isNetworkCardHovered = false
+    @State private var hoveredID: URL?
+    private let onFocusCanvas: () -> Void
 
-    public init(store: ExplorerStore) {
+    public init(store: ExplorerStore, onFocusCanvas: @escaping () -> Void = {}) {
         self.store = store
+        self.onFocusCanvas = onFocusCanvas
     }
 
-    private struct UserFolderTile: Identifiable {
-        let id: String
-        let title: String
-        let url: URL
-        let iconKind: FluentIconKind
+    private var folderColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: min(185, max(96, paneWidth - 64)), maximum: 240), spacing: 12)]
     }
 
-    private var standardUserFolders: [UserFolderTile] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return [
-            UserFolderTile(id: "desktop", title: "Desktop", url: home.appendingPathComponent("Desktop", isDirectory: true), iconKind: .desktop),
-            UserFolderTile(id: "documents", title: "Documents", url: home.appendingPathComponent("Documents", isDirectory: true), iconKind: .documents),
-            UserFolderTile(id: "downloads", title: "Downloads", url: home.appendingPathComponent("Downloads", isDirectory: true), iconKind: .downloads),
-            UserFolderTile(id: "pictures", title: "Pictures", url: home.appendingPathComponent("Pictures", isDirectory: true), iconKind: .pictures),
-            UserFolderTile(id: "music", title: "Music", url: home.appendingPathComponent("Music", isDirectory: true), iconKind: .music),
-            UserFolderTile(id: "videos", title: "Videos", url: home.appendingPathComponent("Movies", isDirectory: true), iconKind: .videos)
-        ]
+    private var driveColumns: [GridItem] {
+        [GridItem(.adaptive(minimum: min(265, max(96, paneWidth - 64)), maximum: 340), spacing: 12)]
     }
-
-    private var localDrives: [VolumeInfo] {
-        store.volumes.filter { $0.volumeKind == .internalDrive || $0.volumeKind == .externalDrive }
-    }
-
-    private var networkAndCloudLocations: [VolumeInfo] {
-        store.volumes.filter { $0.volumeKind == .networkDrive || $0.volumeKind == .cloudDrive } + store.cloudLocations
-    }
-
-    private let folderColumns = [
-        GridItem(.adaptive(minimum: 185, maximum: 240), spacing: 12)
-    ]
-
-    private let driveColumns = [
-        GridItem(.adaptive(minimum: 265, maximum: 340), spacing: 12)
-    ]
 
     public var body: some View {
-        ScrollView {
+        let items = store.thisPCItems
+        let folders = items.filter { $0.section == .folders }
+        let drives = items.filter { $0.section == .drives }
+        let containers = items.filter { $0.section == .docker }
+        let network = items.filter { $0.section == .network }
+        return ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 // Folders section
                 VStack(alignment: .leading, spacing: 10) {
                     Win11SectionHeader(
                         title: "Folders",
-                        count: standardUserFolders.count,
+                        count: folders.count,
                         isCollapsed: isFoldersCollapsed
                     ) {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -70,9 +50,7 @@ public struct ThisPCView: View {
 
                     if !isFoldersCollapsed {
                         LazyVGrid(columns: folderColumns, spacing: 10) {
-                            ForEach(standardUserFolders) { folder in
-                                folderCard(folder)
-                            }
+                            ForEach(folders) { card($0) }
                         }
                         .padding(.horizontal, 6)
                     }
@@ -82,7 +60,7 @@ public struct ThisPCView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Win11SectionHeader(
                         title: "Devices and drives",
-                        count: localDrives.count,
+                        count: drives.count,
                         isCollapsed: isDrivesCollapsed
                     ) {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -91,27 +69,47 @@ public struct ThisPCView: View {
                     }
 
                     if !isDrivesCollapsed {
-                        if localDrives.isEmpty {
+                        if drives.isEmpty {
                             Text("No local drives detected.")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(theme.palette.textSecondary)
                                 .padding(.horizontal, 12)
                         } else {
                             LazyVGrid(columns: driveColumns, spacing: 12) {
-                                ForEach(localDrives) { volume in
-                                    driveCard(volume)
-                                }
+                                ForEach(drives) { card($0) }
                             }
                             .padding(.horizontal, 6)
                         }
                     }
                 }
 
+                VStack(alignment: .leading, spacing: 10) {
+                    Win11SectionHeader(title: "Docker", count: containers.count, isCollapsed: isDockerCollapsed) {
+                        isDockerCollapsed.toggle()
+                    }
+                    if !isDockerCollapsed {
+                        if let message = store.docker.driveMessage {
+                            Text(message)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(theme.palette.textSecondary)
+                                .padding(.horizontal, 12)
+                        } else {
+                            LazyVGrid(columns: driveColumns, spacing: 12) {
+                                ForEach(containers) { card($0) }
+                            }
+                            .padding(.horizontal, 6)
+                        }
+                    }
+                }
+                .task(id: isDockerCollapsed) {
+                    if !isDockerCollapsed && !store.snapshotMode { await store.docker.monitor() }
+                }
+
                 // Network locations section
                 VStack(alignment: .leading, spacing: 10) {
                     Win11SectionHeader(
                         title: "Network locations",
-                        count: networkAndCloudLocations.count + 1,
+                        count: network.count,
                         isCollapsed: isNetworkCollapsed
                     ) {
                         withAnimation(.easeInOut(duration: 0.16)) {
@@ -121,34 +119,89 @@ public struct ThisPCView: View {
 
                     if !isNetworkCollapsed {
                         LazyVGrid(columns: driveColumns, spacing: 12) {
-                            ForEach(networkAndCloudLocations) { volume in
-                                driveCard(volume)
-                            }
-
-                            networkDiscoveryCard
+                            ForEach(network) { card($0) }
                         }
                         .padding(.horizontal, 6)
                     }
                 }
             }
             .padding(20)
+            // A click beside a card must clear selection immediately, even
+            // while its double-tap recognizer is waiting for a second click.
+            .background {
+                Color.clear.contentShape(Rectangle()).onTapGesture {
+                    onFocusCanvas()
+                    store.deselectAll()
+                }
+            }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
         .background(theme.palette.contentCanvas)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onFocusCanvas()
+            store.deselectAll()
+        }
         .onCanvasRightClick {
+            onFocusCanvas()
+            store.deselectAll()
             store.showContextMenu(for: .background(.thisPC))
         }
     }
 
-    private func folderCard(_ folder: UserFolderTile) -> some View {
-        let isHovered = hoveredFolderID == folder.id
-        return HStack(spacing: 12) {
-            FluentIconView(kind: folder.iconKind, size: 32)
+    private func card(_ item: ThisPCItem) -> some View {
+        let selected = store.activeTab.selectedURLs.contains(item.id)
+        let shape = RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
+        return Group {
+            if let volume = item.volume {
+                driveCard(volume)
+            } else if let drive = item.location.dockerLocation?.container {
+                DockerDriveLabel(drive: drive)
+            } else if item.location == .network {
+                networkDiscoveryCard
+            } else {
+                folderCard(item)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(shape.fill(selected ? theme.palette.selectionFill :
+            (hoveredID == item.id ? theme.palette.hoverFill : theme.palette.cardSurface)))
+        .overlay(shape.stroke(selected ? theme.palette.accentBlue : theme.palette.borderSubtle, lineWidth: 1))
+        .contentShape(Rectangle())
+        .onHover { hoveredID = $0 ? item.id : nil }
+        .onTapGesture {
+            onFocusCanvas()
+            let flags = NSEvent.modifierFlags
+            store.clickThisPCItem(item, clickCount: 1,
+                                  extending: flags.contains(.shift), toggling: flags.contains(.command))
+        }
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            let flags = NSEvent.modifierFlags
+            guard !flags.contains(.shift), !flags.contains(.command) else { return }
+            store.clickThisPCItem(item, clickCount: 2, extending: false, toggling: false)
+        })
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { store.navigate(to: item.location) }
+        .overlay {
+            RightClickHandlerOverlay {
+                onFocusCanvas()
+                if !selected { store.selectItem(url: item.id) }
+                store.showContextMenu(for: .thisPCItem(item.location))
+            }
+        }
+    }
+
+    private func folderCard(_ folder: ThisPCItem) -> some View {
+        HStack(spacing: 12) {
+            FluentIconView(kind: FluentIconKind(locationIcon: folder.icon), size: 32)
             VStack(alignment: .leading, spacing: 2) {
                 Text(folder.title)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(theme.palette.textPrimary)
                     .lineLimit(1)
-                Text(folder.url.path)
+                Text(folder.id.path)
                     .font(.system(size: 11))
                     .foregroundStyle(theme.palette.textSecondary)
                     .lineLimit(1)
@@ -156,33 +209,9 @@ public struct ThisPCView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
-                .fill(isHovered ? theme.palette.hoverFill : theme.palette.cardSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
-                .stroke(theme.palette.borderSubtle, lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onHover { hoveredFolderID = $0 ? folder.id : nil }
-        .onTapGesture {
-            let clickCount = NSApp.currentEvent?.clickCount ?? 1
-            if clickCount >= 2 || store.settings.singleClickToOpen {
-                store.navigate(to: .folder(folder.url))
-            }
-        }
-        .overlay {
-            RightClickHandlerOverlay {
-                store.showContextMenu(for: .sidebarItem(folder.url))
-            }
-        }
     }
 
     private func driveCard(_ volume: VolumeInfo) -> some View {
-        let isHovered = hoveredVolumeURL == volume.url
         let isNearFull = volume.usedFraction >= 0.90
         let barColor = isNearFull
             ? Color(red: 0.769, green: 0.169, blue: 0.110) // #C42B1C
@@ -191,7 +220,7 @@ public struct ThisPCView: View {
         let totalString = ExplorerViewFormatting.formattedDriveSpace(volume.totalBytes)
 
         return HStack(spacing: 12) {
-            FluentIconView(kind: iconKind(for: volume.volumeKind), size: 42)
+            FluentIconView(kind: FluentIconKind(locationIcon: volume.volumeKind.iconKind), size: 42)
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
@@ -230,29 +259,6 @@ public struct ThisPCView: View {
                     .lineLimit(1)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
-                .fill(isHovered ? theme.palette.hoverFill : theme.palette.cardSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
-                .stroke(theme.palette.borderSubtle, lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onHover { hoveredVolumeURL = $0 ? volume.url : nil }
-        .onTapGesture {
-            let clickCount = NSApp.currentEvent?.clickCount ?? 1
-            if clickCount >= 2 || store.settings.singleClickToOpen {
-                store.navigate(to: .folder(volume.url))
-            }
-        }
-        .overlay {
-            RightClickHandlerOverlay {
-                store.showContextMenu(for: .sidebarItem(volume.url))
-            }
-        }
     }
 
     private var networkDiscoveryCard: some View {
@@ -271,33 +277,6 @@ public struct ThisPCView: View {
             Image(systemName: "chevron.right")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.palette.textSecondary)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
-                .fill(isNetworkCardHovered ? theme.palette.hoverFill : theme.palette.cardSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
-                .stroke(theme.palette.borderSubtle, lineWidth: 1)
-        )
-        .contentShape(Rectangle())
-        .onHover { isNetworkCardHovered = $0 }
-        .onTapGesture {
-            let clickCount = NSApp.currentEvent?.clickCount ?? 1
-            if clickCount >= 2 || store.settings.singleClickToOpen {
-                store.navigate(to: .network)
-            }
-        }
-    }
-
-    private func iconKind(for volumeKind: VolumeKind) -> FluentIconKind {
-        switch volumeKind {
-        case .internalDrive: return .hardDrive
-        case .externalDrive: return .externalDrive
-        case .networkDrive: return .networkDrive
-        case .cloudDrive: return .cloudDrive
         }
     }
 }

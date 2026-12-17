@@ -18,6 +18,13 @@ public final class TaskbarCoordinator {
     private var menuBarCovers: [CGDirectDisplayID: MenuBarCover] = [:]
     private var screenFramesAX: [CGRect] = []
     private let pointerGuard = MenuBarPointerGuard()
+    let snips = SnippingTray()
+    var onWindowSnapshot: (([OnScreenWindowSnapshot]) -> Void)?
+    var isMaximizedCaptionAtPoint: (CGPoint) -> Bool = { _ in false }
+
+    func titleDragEnded(at point: CGPoint) {
+        pointerGuard.titleDragEnded(at: point)
+    }
     private var autoHideTimer: Timer?
     private var isAutoHidden = false
 
@@ -90,6 +97,7 @@ public final class TaskbarCoordinator {
 
             p.contentView = NSHostingView(rootView: TaskbarView(
                 width: screen.frame.width,
+                snips: snips,
                 model: model,
                 system: system,
                 onStartClick: { [weak self] in
@@ -157,12 +165,11 @@ public final class TaskbarCoordinator {
     }
 
     // Fullscreen apps keep every pixel of their content, with the same edge guard.
-    func guardedMouseLocation(_ point: CGPoint, draggingWindow: Bool) -> CGPoint? {
+    func guardedMouseLocation(_ point: CGPoint, draggingWindow: Bool, deltaY: Int64) -> CGPoint? {
         guard system.topMenuBarHidden, model.config.showWindowChromeBar else { return nil }
-        // Do not paint anything in response to a pointer event. The menu
-        // normally stays hidden and the compositor owns the desktop edge.
-        return MenuBarEdgeGuard.guardedLocation(
-            for: point, screenFramesAX: screenFramesAX, draggingWindow: draggingWindow
+        return pointerGuard.guardedLocation(
+            for: point, screenFramesAX: screenFramesAX, draggingWindow: draggingWindow, deltaY: deltaY,
+            isMaximizedCaptionAtPoint: isMaximizedCaptionAtPoint
         )
     }
 
@@ -186,16 +193,23 @@ public final class TaskbarCoordinator {
         let height = CGFloat(model.config.taskbarHeight)
         let primaryH = AccessibilityBridge.primaryScreenHeight()
         var menuFrames: [(frame: CGRect, layer: Int)] = []
-        let windowFrames = AccessibilityBridge.onScreenNormalWindows(onMenuFrame: {
+        let snapshots = AccessibilityBridge.onScreenNormalWindows(onMenuFrame: {
             menuFrames.append(($0, $1))
-        }).map {
-            WindowChromeGeometry.axRectToCocoa($0.axBounds, primaryScreenHeight: primaryH)
+        })
+        onWindowSnapshot?(snapshots)
+        let windowFrames = snapshots.compactMap { snapshot -> CGRect? in
+            let own = snapshot.pid == getpid()
+            guard MenuBarEdgeGuard.protectsWindowContent(
+                isShell: own, ignoresMouseEvents: own &&
+                    NSApp.window(withWindowNumber: Int(snapshot.windowID))?.ignoresMouseEvents == true
+            ) else { return nil }
+            return WindowChromeGeometry.axRectToCocoa(snapshot.axBounds, primaryScreenHeight: primaryH)
         }
         screenFramesAX = NSScreen.screens.map {
             WindowChromeGeometry.cocoaRectToAX($0.frame, primaryScreenHeight: primaryH)
         }
         let protectEdge = system.topMenuBarHidden && model.config.showWindowChromeBar
-        pointerGuard.update(protectEdge && system.hasAccessibilityPermission ? screenFramesAX : [])
+        var revealedBands: [CGRect] = []
 
         for screen in NSScreen.screens {
             guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
@@ -204,43 +218,49 @@ public final class TaskbarCoordinator {
                 continue
             }
 
-            // Hide when frontmost window on this screen is in native macOS fullscreen
-            if let front = windowFrames.first(where: { $0.intersects(screen.frame) }),
-               WindowChromeGeometry.isFullscreenWindow(front, on: screen.frame) {
-                panel.orderOut(nil)
-                menuBarCovers[displayID]?.hide()
-                continue
-            }
+            let fullscreen = windowFrames.first(where: { $0.intersects(screen.frame) }).map {
+                WindowChromeGeometry.isFullscreenWindow($0, on: screen.frame)
+            } ?? false
 
             if protectEdge,
                let frame = MenuBarEdgeGuard.coverFrame(
                 screenFrameCocoa: screen.frame, safeAreaTopInset: screen.safeAreaInsets.top,
                 barHeight: CGFloat(model.config.windowBarHeight)
-               ), screen.safeAreaInsets.top > 1 || MenuBarEdgeGuard.canCoverDesktop(frame, windows: windowFrames) {
-                let cover = menuBarCovers[displayID] ?? MenuBarCover(frame: frame)
-                menuBarCovers[displayID] = cover
+               ) {
                 let band = WindowChromeGeometry.cocoaRectToAX(frame, primaryScreenHeight: primaryH)
-                let edgeContact = MenuBarEdgeGuard.isNearExposedEdge(
-                    point: CGPoint(x: mouse.x, y: primaryH - mouse.y),
-                    band: band, screens: screenFramesAX
+                let menuVisible = MenuBarEdgeGuard.containsNativeMenu(
+                    in: band, surfacesAX: menuFrames, statusLayer: NSWindow.Level.statusBar.rawValue
                 )
-                cover.update(
-                    displayID: displayID, screen: screen, frame: frame, bandAX: band,
-                    menuVisible: MenuBarEdgeGuard.containsNativeMenu(
-                        in: band, surfacesAX: menuFrames, statusLayer: NSWindow.Level.statusBar.rawValue
-                    ),
-                    edgeContact: edgeContact,
-                    menuBackdrop: menuFrames.contains { surface in
-                        surface.layer == NSWindow.Level.mainMenu.rawValue &&
-                            surface.frame.intersection(band).height > 2
-                    },
-                    refreshWallpaper: refreshWallpaper,
-                    canCapture: system.hasScreenRecordingPermission
-                )
+                // Recovery applies even over wallpaper. A cover can conceal
+                // a menu without actually dismissing it in Window Server.
+                if menuVisible { revealedBands.append(band) }
+                if !fullscreen && (screen.safeAreaInsets.top > 1 || MenuBarEdgeGuard.canCoverDesktop(frame, windows: windowFrames)) {
+                    let cover = menuBarCovers[displayID] ?? MenuBarCover(frame: frame)
+                    menuBarCovers[displayID] = cover
+                    cover.update(
+                        displayID: displayID, screen: screen, frame: frame, bandAX: band,
+                        menuVisible: menuVisible,
+                        menuBackdrop: menuFrames.contains { surface in
+                            surface.layer == NSWindow.Level.mainMenu.rawValue &&
+                                surface.frame.intersection(band).width > 0 &&
+                                surface.frame.intersection(band).height > 2
+                        },
+                        refreshWallpaper: refreshWallpaper,
+                        canCapture: system.hasScreenRecordingPermission
+                    )
+                } else {
+                    // A maximized or snapped window owns these pixels. Keep its
+                    // real controls usable even if the OS reveals a menu here.
+                    menuBarCovers[displayID]?.hide(invalidate: refreshWallpaper || !system.hasScreenRecordingPermission)
+                }
             } else {
                 menuBarCovers[displayID]?.hide()
             }
 
+            if fullscreen {
+                if panel.isVisible { panel.orderOut(nil) }
+                continue
+            }
             guard !model.isUserInteractingWithWindow else { continue }
             if model.config.taskbarAutoHide {
                 let nearBottom = screen.frame.contains(CGPoint(x: mouse.x, y: screen.frame.minY + 1))
@@ -267,6 +287,12 @@ public final class TaskbarCoordinator {
                 }
             }
         }
+        pointerGuard.update(
+            protectEdge && system.hasAccessibilityPermission && !snips.isSelecting ? screenFramesAX : [],
+            revealedBands: revealedBands,
+            interacting: model.isUserInteractingWithWindow || NSEvent.pressedMouseButtons != 0,
+            isMaximizedCaptionAtPoint: isMaximizedCaptionAtPoint
+        )
     }
 }
 
@@ -295,13 +321,20 @@ private final class MenuBarCover {
         panel.backgroundColor = .black
         panel.isOpaque = true
         panel.hasShadow = false
-        panel.ignoresMouseEvents = false
+        // A caption or Explorer tab can move under the cover between polls.
+        panel.ignoresMouseEvents = true
         imageView.imageScaling = .scaleAxesIndependently
         panel.contentView = imageView
     }
 
-    func hide() {
-        bandAX = nil
+    func hide(invalidate: Bool = true) {
+        // Retain the verified strip across temporary overlap. A recording
+        // border or a caption may prevent a second clean sample for minutes.
+        if invalidate {
+            bandAX = nil
+            imageView.image = nil
+            matchesDesktop = false
+        }
         refresh?.cancel()
         refresh = nil
         if panel.isVisible { panel.orderOut(nil) }
@@ -309,7 +342,7 @@ private final class MenuBarCover {
 
     func update(
         displayID: CGDirectDisplayID, screen: NSScreen, frame: CGRect, bandAX: CGRect,
-        menuVisible: Bool, edgeContact: Bool, menuBackdrop: Bool, refreshWallpaper: Bool, canCapture: Bool
+        menuVisible: Bool, menuBackdrop: Bool, refreshWallpaper: Bool, canCapture: Bool
     ) {
         let changed = self.bandAX != bandAX || panel.frame != frame
         self.bandAX = bandAX
@@ -322,7 +355,7 @@ private final class MenuBarCover {
             nextWallpaperCheck = now + 10
             let url = enabled ? NSWorkspace.shared.desktopImageURL(for: screen) : nil
             if changed || refreshWallpaper || enabled != captureEnabled || url != wallpaperURL ||
-                imageView.image == nil || (!matchesDesktop && enabled && !menuVisible && !menuBackdrop) {
+                imageView.image == nil {
                 refresh?.cancel()
                 captureEnabled = enabled
                 if changed || refreshWallpaper || url != wallpaperURL || !enabled {
@@ -330,39 +363,38 @@ private final class MenuBarCover {
                     matchesDesktop = false
                 }
                 wallpaperURL = url
-                if enabled {
+                if enabled && !menuVisible && !menuBackdrop {
                     refresh = Task { [weak self] in
-                        let exact = await Self.unobstructedDesktop(in: bandAX)
-                        var image = exact
-                        if image == nil && !Task.isCancelled {
-                            image = await Self.desktopStrip(displayID: displayID, bandAX: bandAX)
-                        }
+                        let image = await Self.unobstructedDesktop(in: bandAX, displayID: displayID)
                         guard !Task.isCancelled, let self else { return }
                         guard let image else {
-                            self.nextWallpaperCheck = ProcessInfo.processInfo.systemUptime + 0.5
+                            self.nextWallpaperCheck = ProcessInfo.processInfo.systemUptime + 1
                             return
                         }
-                        self.matchesDesktop = exact != nil
+                        self.matchesDesktop = true
                         self.imageView.image = NSImage(cgImage: image, size: frame.size)
-                        if self.matchesDesktop && !self.didVerifyDesktop {
+                        if !self.didVerifyDesktop {
                             self.didVerifyDesktop = true
                             ShellLogger.log("Verified unobstructed top edge for display \(displayID) at \(image.width)x\(image.height)")
                         }
                     }
+                } else if enabled {
+                    nextWallpaperCheck = now + 1
                 }
             }
         }
 
-        // During a reveal animation the full-width menu backdrop can be
-        // the only visible layer. Never show an unshaded strip on hover.
-        let needed = notched || menuVisible || (matchesDesktop && (edgeContact || menuBackdrop))
+        let needed = MenuBarEdgeGuard.shouldShowCover(
+            notched: notched, hasImage: imageView.image != nil,
+            matchesDesktop: matchesDesktop, menuVisible: menuVisible
+        )
         if needed && !panel.isVisible { panel.orderFrontRegardless() }
         if !needed && panel.isVisible { panel.orderOut(nil) }
     }
 
     /// Capture the actual composited pixels, including the wallpaper's top
     /// gradient. Reject any menu, dimmer, app or panel before AND after capture.
-    private static func unobstructedDesktop(in band: CGRect) async -> CGImage? {
+    private static func unobstructedDesktop(in band: CGRect, displayID: CGDirectDisplayID) async -> CGImage? {
         func clear() -> Bool {
             guard let rows = CGWindowListCopyWindowInfo(
                 [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
@@ -374,28 +406,34 @@ private final class MenuBarCover {
                       let bounds = row[kCGWindowBounds as String] as? [String: Any],
                       let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary)
                 else { return false }
-                return frame.intersection(band).height > 0
+                let overlap = frame.intersection(band)
+                return overlap.width > 0 && overlap.height > 0
             }
         }
-        guard #available(macOS 26, *), clear() else { return nil }
-        let config = SCScreenshotConfiguration()
-        config.showsCursor = false
-        config.displayIntent = .local
-        config.dynamicRange = .sdr
-        guard let image = try? await SCScreenshotManager.captureScreenshot(rect: band, configuration: config).sdrImage,
-              !Task.isCancelled, clear() else { return nil }
+        guard clear() else { return nil }
+        let image: CGImage?
+        if #available(macOS 26, *) {
+            let config = SCScreenshotConfiguration()
+            config.showsCursor = false
+            config.displayIntent = .local
+            config.dynamicRange = .sdr
+            image = try? await SCScreenshotManager.captureScreenshot(rect: band, configuration: config).sdrImage
+        } else if #available(macOS 15.2, *) {
+            image = try? await SCScreenshotManager.captureImage(in: band)
+        } else {
+            image = await desktopStrip(displayID: displayID, bandAX: band)
+        }
+        guard !Task.isCancelled, clear() else { return nil }
         return image
     }
 
-    /// Fallback used only to cover a detected native menu. Excluding every
-    /// menu layer prevents caching the revealed menu as wallpaper.
+    /// macOS 15.0–15.1 need a display filter for the same unobstructed crop.
     private static func desktopStrip(displayID: CGDirectDisplayID, bandAX: CGRect) async -> CGImage? {
         guard let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
               !Task.isCancelled,
               let display = content.displays.first(where: { $0.displayID == displayID }),
               display.frame.contains(bandAX) else { return nil }
-        let filter = SCContentFilter(display: display, excludingWindows: content.windows)
-        filter.includeMenuBar = false
+        let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
         config.showsCursor = false
         config.sourceRect = bandAX.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
@@ -411,6 +449,7 @@ private final class MenuBarCover {
 private struct TaskbarView: View {
     private static let spotlightURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Spotlight")
     let width: CGFloat
+    let snips: SnippingTray
     let model: RunningAppsModel
     let system: SystemControlsBridge
     let onStartClick: () -> Void
@@ -432,7 +471,8 @@ private struct TaskbarView: View {
             width: width, alignment: model.config.taskbarAlignment,
             appCount: model.taskbarItems.count, extraCount: inline.count,
             showsWidgets: model.config.showWidgetsButton, showsPermissionWarning: permissionsMissing,
-            showsSpotlightShortcut: spotlight != nil || Self.spotlightURL != nil
+            showsSpotlightShortcut: spotlight != nil || Self.spotlightURL != nil,
+            showsSnip: snips.isVisible
         )
         let extras = inline.suffix(layout.visibleExtras)
         ZStack(alignment: .leading) {
@@ -453,6 +493,7 @@ private struct TaskbarView: View {
 
                 // Right System Tray + Clock + Show Desktop Sliver
                 HStack(spacing: 4) {
+                    if snips.isVisible { SnippingTrayButton(tray: snips) }
                     if permissionsMissing {
                         Button(action: onQuickSettingsClick) {
                             HStack(spacing: 4) {

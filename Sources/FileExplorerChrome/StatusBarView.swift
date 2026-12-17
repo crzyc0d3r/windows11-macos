@@ -18,8 +18,11 @@ public struct StatusBarView: View {
             Text(itemCountText)
             separator
 
-            if !store.selectedItems.isEmpty {
+            if !store.selectedItems.isEmpty || !store.selectedThisPCItems.isEmpty {
                 Text(selectionSummaryText)
+                separator
+            } else if store.selectedPeer != nil || store.selectedDockerEntry != nil {
+                Text("1 item selected")
                 separator
             }
 
@@ -57,7 +60,10 @@ public struct StatusBarView: View {
 
     private var displayedItemCount: Int {
         switch store.activeTab.location {
-        case .thisPC: return store.volumes.count
+        case .home: return store.selectableURLs.count
+        case .docker: return store.docker.itemCount
+        case .tailscale: return store.visiblePeers.count
+        case .thisPC: return store.thisPCItems.count
         case .network: return store.volumes.filter { $0.volumeKind == .networkDrive }.count
         default: return store.currentItems.count
         }
@@ -65,7 +71,9 @@ public struct StatusBarView: View {
 
     private var selectionSummaryText: String {
         let selected = store.selectedItems
-        let countLabel = selected.count == 1 ? "1 item selected" : "\(selected.count) items selected"
+        let count = selected.count + store.selectedThisPCItems.count
+        let countLabel = count == 1 ? "1 item selected" : "\(count) items selected"
+        guard store.activeTab.location != .home else { return countLabel }
         let files = selected.filter { !$0.isDirectory }
         guard !files.isEmpty else { return countLabel }
         let totalSize = files.reduce(Int64(0)) { $0 + $1.size }

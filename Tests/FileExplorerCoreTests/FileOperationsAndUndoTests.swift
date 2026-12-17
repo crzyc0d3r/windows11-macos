@@ -120,6 +120,107 @@ struct FileOperationsAndUndoTests {
         #expect(try String(contentsOf: extractedFile, encoding: .utf8) == "hello zip")
     }
 
+    @Test("Quick compression writes real archives of only the selected entries", arguments: ArchiveFormat.allCases)
+    func archiveRoundTrip(format: ArchiveFormat) async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = FileOperationsEngine()
+        let folder = try await engine.createFolder(in: dir, named: "@Folder")
+        let file = dir.appendingPathComponent("-two words.txt")
+        try Data("nested".utf8).write(to: folder.appendingPathComponent("inside.txt"))
+        try Data("outside".utf8).write(to: file)
+        try Data().write(to: dir.appendingPathComponent("unselected"))
+        let urls = [folder, file]
+        let options = try #require(ArchiveOptions(format: format, urls: urls))
+        let output = try await engine.compress(urls: urls, options: options)
+        #expect(output.lastPathComponent == "Archive.\(format.rawValue.lowercased())")
+        let contents = try Data(contentsOf: output)
+        switch format {
+        case .zip: #expect(contents.starts(with: [0x50, 0x4B, 0x03, 0x04]))
+        case .sevenZip: #expect(contents.starts(with: [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]))
+        case .tar: #expect(contents.dropFirst(257).starts(with: "ustar".utf8))
+        }
+        let extracted = try await engine.extractArchive(at: output)
+        #expect(try String(contentsOf: extracted.appendingPathComponent("@Folder/inside.txt"), encoding: .utf8) == "nested")
+        #expect(try String(contentsOf: extracted.appendingPathComponent(file.lastPathComponent), encoding: .utf8) == "outside")
+        #expect(!FileManager.default.fileExists(atPath: extracted.appendingPathComponent("unselected").path))
+    }
+
+    @Test("Additional options preserve both namesakes, custom destination and existing archives", arguments: ArchiveFormat.allCases)
+    func archiveOptions(format: ArchiveFormat) async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = FileOperationsEngine()
+        let source = try await engine.createFolder(in: dir, named: "source")
+        let destination = try await engine.createFolder(in: dir, named: "destination")
+        let urls = [dir, source].map { $0.appendingPathComponent("same.txt") }
+        for (index, url) in urls.enumerated() { try Data([UInt8(index)]).write(to: url) }
+        var options = try #require(ArchiveOptions(format: format, urls: urls))
+        options.name = "My archive"
+        options.level = 2
+        options.destinationFolder = destination
+        for method in format.methods {
+            options.method = method
+            let existing = destination.appendingPathComponent("My archive.\(options.fileExtension)")
+            try Data("keep".utf8).write(to: existing)
+            let archive = try await engine.compress(urls: urls, options: options)
+            #expect(archive.deletingLastPathComponent() == destination)
+            #expect(archive != existing)
+            #expect(archive.lastPathComponent.hasSuffix(".\(options.fileExtension)"))
+            #expect(try Data(contentsOf: existing) == Data("keep".utf8))
+            let extracted = try await engine.extractArchive(at: archive)
+            #expect(try Data(contentsOf: extracted.appendingPathComponent("same.txt")) == Data([0]))
+            #expect(try Data(contentsOf: extracted.appendingPathComponent("same (2).txt")) == Data([1]))
+        }
+    }
+
+    @Test("Invalid archive names, recursive destinations and failing inputs leave no partial archive")
+    func archiveFailure() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let engine = FileOperationsEngine()
+        let missing = dir.appendingPathComponent("missing")
+        var options = try #require(ArchiveOptions(format: .tar, urls: [missing]))
+        options.name = "../outside"
+        #expect(options.fileName == nil)
+        options.name = "test"
+        await #expect(throws: FileSystemError.self) { try await engine.compress(urls: [dir], options: options) }
+        await #expect(throws: FileSystemError.self) { try await engine.compress(urls: [missing], options: options) }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+    }
+
+    @MainActor
+    @Test("Live compression refreshes the selection and undo history without losing custom destinations")
+    func archiveLiveStore() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("Notes.txt")
+        let elsewhere = root.appendingPathComponent("Elsewhere", isDirectory: true)
+        try Data("important".utf8).write(to: source)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: false)
+        let store = ExplorerStore(persistenceDirectory: elsewhere)
+        store.navigate(to: .folder(root))
+        await store.refreshAsync()
+        store.selectItem(url: source)
+        store.showCompressionOptions(urls: [source])
+        var options = try #require(store.compressionRequest?.options)
+        #expect(options.method == .deflate)
+        options.format = .sevenZip
+        #expect(options.method == .lzma2)
+        let first = await store.performCompressItems(urls: [source], options: options)
+        let archive = try #require(first)
+        #expect(archive.lastPathComponent == "Notes.7z")
+        #expect(store.canUndo)
+        #expect(store.selectedItems.map(\.url) == [archive])
+        options.format = .tar
+        #expect(options.method == .store)
+        options.destinationFolder = elsewhere
+        let other = await store.performCompressItems(urls: [source], options: options)
+        #expect(other == elsewhere.appendingPathComponent("Notes.tar"))
+        #expect(store.selectedItems.map(\.url) == [archive])
+        #expect(store.lastErrorMessage == nil)
+    }
+
     @MainActor
     @Test("ExplorerStore real-filesystem undo and redo work for rename, move, newFolder, and trash-restore")
     func undoAndRedoLifecycle() async throws {

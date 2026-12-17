@@ -17,6 +17,10 @@ struct CommandBarView: View {
                 recycleBinActions
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
+            } else if store.activeTab.location.dockerLocation != nil {
+                dockerActions
+            } else if store.activeTab.location == .tailscale {
+                tailscaleActions
             } else {
                 standardActions
                     .fixedSize(horizontal: true, vertical: false)
@@ -76,6 +80,73 @@ struct CommandBarView: View {
         }
     }
 
+    // MARK: - Docker and Tailscale
+
+    private var dockerActions: some View {
+        HStack(spacing: 4) {
+            if store.activeTab.location.dockerLocation?.container != nil {
+                newMenu(isEnabled: store.canRequestDocker(.createFolder))
+                toolbarDivider
+                CommandIconButton(symbol: .cut, isEnabled: store.canRequestDocker(.move), tooltip: "Cut within this drive (⌘X)") {
+                    store.cutSelectedItems()
+                }
+                CommandIconButton(symbol: .copy, isEnabled: store.canRequestDocker(.copy), tooltip: "Copy within this drive (⌘C)") {
+                    store.copySelectedItems()
+                }
+                CommandIconButton(symbol: .paste, isEnabled: store.canRequestDocker(.importItems), tooltip: "Paste (⌘V)") {
+                    store.pasteIntoCurrentFolder()
+                }
+                toolbarDivider
+                CommandBarTextButton(title: "Import…", systemName: "square.and.arrow.down",
+                                     isEnabled: store.canRequestDocker(.importItems)) {
+                    store.requestDocker(.importItems)
+                }.help("Import files or folders from this Mac")
+                CommandBarTextButton(title: "Copy to Mac…", systemName: "square.and.arrow.up",
+                                     isEnabled: store.canRequestDocker(.export)) {
+                    store.requestDocker(.export)
+                }
+                toolbarDivider
+                CommandIconButton(symbol: .rename, isEnabled: store.canRequestDocker(.rename), tooltip: "Rename (F2)") {
+                    store.requestDocker(.rename)
+                }
+                CommandIconButton(symbol: .delete, isEnabled: store.canRequestDocker(.delete), tooltip: "Delete… (⌘⌫)") {
+                    store.requestDocker(.delete)
+                }
+            } else {
+                CommandBarTextButton(title: "Refresh containers", systemName: "arrow.clockwise", isEnabled: true) {
+                    store.refresh()
+                }
+            }
+            toolbarDivider
+            viewMenu
+            moreMenu
+        }
+    }
+
+    private var tailscaleActions: some View {
+        let peer = store.selectedPeer
+        return HStack(spacing: 4) {
+            CommandBarTextButton(title: "Browse shares…", systemName: "externaldrive.connected.to.line.below",
+                                 isEnabled: peer?.smbURL != nil && store.connectingPeerID == nil) {
+                if let peer { store.browseShares(of: peer) }
+            }
+            CommandBarTextButton(title: "Copy IP", systemName: "doc.on.doc", isEnabled: peer != nil) {
+                if let peer { copyString(peer.ip) }
+            }
+            CommandBarTextButton(title: "Refresh", systemName: "arrow.clockwise", isEnabled: !store.tailscale.isLoading) {
+                Task { await store.tailscale.discover() }
+            }
+            toolbarDivider
+            viewMenu
+            moreMenu
+        }
+    }
+
+    private func copyString(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
     // MARK: - Standard Command Bar
 
     private var standardActions: some View {
@@ -91,7 +162,7 @@ struct CommandBarView: View {
             HStack(spacing: 16) {
                 CommandIconButton(
                     symbol: .cut,
-                    isEnabled: hasSelection,
+                    isEnabled: store.canModifySelection,
                     tooltip: "Cut (⌘X)"
                 ) {
                     store.cutSelectedItems()
@@ -115,7 +186,7 @@ struct CommandBarView: View {
 
                 CommandIconButton(
                     symbol: .rename,
-                    isEnabled: primarySelection != nil,
+                    isEnabled: primarySelection != nil && store.activeTab.location.supportsFolderLayout,
                     tooltip: "Rename (F2)"
                 ) {
                     if let item = primarySelection {
@@ -131,7 +202,7 @@ struct CommandBarView: View {
 
                 CommandIconButton(
                     symbol: .delete,
-                    isEnabled: hasSelection,
+                    isEnabled: store.canModifySelection,
                     tooltip: "Delete (⌘⌫)"
                 ) {
                     store.deleteSelectedItems()
@@ -142,6 +213,9 @@ struct CommandBarView: View {
 
             sortMenu
             viewMenu
+            if store.activeTab.location == .home {
+                filterMenu
+            }
             toolbarDivider
             moreMenu
         }
@@ -179,6 +253,24 @@ struct CommandBarView: View {
         }
     }
 
+    private var filterMenu: some View {
+        let filter = store.homeFilter
+        let title = filter == .all ? "Filter" : "Filter (\(filter.displayTitle))"
+        return CommandBarPopupButton(
+            isEnabled: true,
+            tooltip: "Filter by file type (\(filter.displayTitle))",
+            menuBuilder: { buildFilterNSMenu() }
+        ) {
+            menuLabel(.filter, title: title, width: 80)
+                .padding(.horizontal, filter == .all ? 0 : 7)
+                .background(
+                    RoundedRectangle(cornerRadius: theme.cornerRadiusSmall)
+                        .fill(filter == .all ? .clear : theme.palette.selectionFill)
+                )
+                .accessibilityValue(filter.displayTitle)
+        }
+    }
+
     private func menuLabel(_ symbol: CommandSymbol, title: String, width: CGFloat) -> some View {
         HStack(spacing: 7) {
             CommandIcon(symbol: symbol)
@@ -189,7 +281,8 @@ struct CommandBarView: View {
                 .font(.system(size: 8, weight: .regular))
                 .foregroundStyle(theme.palette.textPrimary.opacity(0.8))
         }
-        .frame(width: width, height: 32)
+        .frame(minWidth: width)
+        .frame(height: 32)
         .contentShape(Rectangle())
     }
 
@@ -210,9 +303,14 @@ struct CommandBarView: View {
 
     // MARK: - NSMenu Builders
 
-    private func buildNewNSMenu() -> NSMenu {
+    func buildNewNSMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        if store.activeTab.location.dockerLocation != nil {
+            menu.addItem(dockerItem("Folder…", .createFolder, "folder.badge.plus"))
+            menu.addItem(dockerItem("File…", .createFile, "doc.badge.plus"))
+            return menu
+        }
         menu.addItem(makeActionItem(title: "Folder", systemImage: "folder.badge.plus") {
             store.newFolder()
         })
@@ -286,7 +384,22 @@ struct CommandBarView: View {
         return menu
     }
 
-    private func buildViewNSMenu() -> NSMenu {
+    func buildFilterNSMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for type in HomeFileTypeFilter.allCases {
+            menu.addItem(makeActionItem(
+                title: type.displayTitle,
+                systemImage: type.iconSystemName,
+                isChecked: store.homeFilter == type
+            ) {
+                store.setHomeFilter(type)
+            })
+        }
+        return menu
+    }
+
+    func buildViewNSMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -304,11 +417,20 @@ struct CommandBarView: View {
         }
 
         menu.addItem(makeActionItem(
-            title: "Compact view",
-            isChecked: store.settings.compactView
+            title: "Details pane",
+            systemImage: "sidebar.right",
+            isChecked: store.settings.rightPaneMode == .details
         ) {
-            store.toggleCompactView()
+            store.setRightPaneMode(.details)
         })
+        menu.addItem(makeActionItem(
+            title: "Preview pane",
+            systemImage: "rectangle.and.text.magnifyingglass",
+            isChecked: store.settings.rightPaneMode == .preview
+        ) {
+            store.setRightPaneMode(.preview)
+        })
+        menu.addItem(.separator())
 
         let showMenu = NSMenu()
         showMenu.autoenablesItems = false
@@ -319,16 +441,10 @@ struct CommandBarView: View {
             store.toggleNavigationPane()
         })
         showMenu.addItem(makeActionItem(
-            title: "Details pane",
-            isChecked: store.settings.rightPaneMode == .details
+            title: "Compact view",
+            isChecked: store.settings.compactView
         ) {
-            store.setRightPaneMode(.details)
-        })
-        showMenu.addItem(makeActionItem(
-            title: "Preview pane",
-            isChecked: store.settings.rightPaneMode == .preview
-        ) {
-            store.setRightPaneMode(.preview)
+            store.toggleCompactView()
         })
         showMenu.addItem(.separator())
         showMenu.addItem(makeActionItem(
@@ -357,10 +473,47 @@ struct CommandBarView: View {
         return menu
     }
 
-    private func buildMoreNSMenu() -> NSMenu {
-        let hasSelection = !store.selectedItems.isEmpty
-        let canExtract = store.selectedItems.count == 1 && store.selectedItems.first?.kind == .archive
-        let propertiesTarget = store.primarySelectedItem?.url ?? store.activeTab.location.urlIfFolder
+    private func dockerItem(_ title: String, _ action: DockerAction, _ symbol: String) -> NSMenuItem {
+        makeActionItem(title: title, systemImage: symbol, isEnabled: store.canRequestDocker(action)) {
+            store.requestDocker(action)
+        }
+    }
+
+    private func remoteMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        if let location = store.activeTab.location.dockerLocation, location.container != nil {
+            menu.addItem(dockerItem("Edit text…", .edit, "pencil"))
+            menu.addItem(dockerItem("Rename…", .rename, "rectangle.and.pencil.and.ellipsis"))
+            menu.addItem(dockerItem("Move to…", .move, "folder"))
+            menu.addItem(dockerItem("Copy to…", .copy, "doc.on.doc"))
+            menu.addItem(dockerItem("Delete…", .delete, "trash"))
+            menu.addItem(.separator())
+            menu.addItem(dockerItem("Import from Mac…", .importItems, "square.and.arrow.down"))
+            menu.addItem(dockerItem("Copy to Mac…", .export, "square.and.arrow.up"))
+            let path = store.selectedDockerEntry.map { location.appending($0.name) } ?? location
+            menu.addItem(makeActionItem(title: "Copy as path", systemImage: "link") { copyString(path.address) })
+            menu.addItem(.separator())
+        } else if store.activeTab.location == .tailscale {
+            let peer = store.selectedPeer
+            menu.addItem(makeActionItem(title: "Copy DNS name", isEnabled: peer?.dnsName != nil) {
+                if let name = peer?.dnsName { copyString(name) }
+            })
+            menu.addItem(.separator())
+        }
+        menu.addItem(makeActionItem(title: "Options", systemImage: "slider.horizontal.3") { store.openSettings() })
+        return menu
+    }
+
+    func buildMoreNSMenu() -> NSMenu {
+        if store.activeTab.location.dockerLocation != nil || store.activeTab.location == .tailscale {
+            return remoteMenu()
+        }
+        let selection = store.selectedItems
+        let hasSelection = !selection.isEmpty
+        let hasItems = !store.selectableURLs.isEmpty
+        let canExtract = selection.count == 1 && selection.first?.kind == .archive
+        let propertiesTarget = store.propertiesURL
 
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -380,29 +533,40 @@ struct CommandBarView: View {
         menu.addItem(.separator())
         menu.addItem(makeActionItem(
             title: "Select all",
-            isEnabled: !store.currentItems.isEmpty
+            isEnabled: hasItems
         ) {
             store.selectAll()
         })
         menu.addItem(makeActionItem(
             title: "Select none",
-            isEnabled: hasSelection
+            isEnabled: hasSelection || !store.selectedThisPCItems.isEmpty
         ) {
             store.deselectAll()
         })
         menu.addItem(makeActionItem(
             title: "Invert selection",
-            isEnabled: !store.currentItems.isEmpty
+            isEnabled: hasItems
         ) {
             store.invertSelection()
         })
         menu.addItem(.separator())
-        menu.addItem(makeActionItem(
-            title: "Compress to ZIP file",
-            isEnabled: hasSelection
-        ) {
-            store.zipSelectedItems()
+        let urls = selection.map(\.url)
+        let formats = NSMenu()
+        formats.autoenablesItems = false
+        for format in ArchiveFormat.allCases {
+            formats.addItem(makeActionItem(title: format.displayTitle) {
+                store.compressItems(urls: urls, format: format)
+            })
+        }
+        formats.addItem(.separator())
+        formats.addItem(makeActionItem(title: "Additional options…") {
+            store.showCompressionOptions(urls: urls)
         })
+        let compress = NSMenuItem(title: "Compress to", action: nil, keyEquivalent: "")
+        compress.image = NSImage(systemSymbolName: "doc.zipper", accessibilityDescription: nil)
+        compress.submenu = formats
+        compress.isEnabled = hasSelection
+        menu.addItem(compress)
         menu.addItem(makeActionItem(
             title: "Extract all",
             isEnabled: canExtract
@@ -420,7 +584,7 @@ struct CommandBarView: View {
                 store.showProperties(for: target)
             }
         })
-        menu.addItem(makeActionItem(title: "Options...") {
+        menu.addItem(makeActionItem(title: "Options", systemImage: "slider.horizontal.3") {
             store.openSettings()
         })
         return menu
@@ -434,7 +598,7 @@ struct CommandBarView: View {
         action: @escaping @MainActor () -> Void
     ) -> NSMenuItem {
         let target = MenuClosureTarget(action: action)
-        let item = NSMenuItem(title: title, action: #selector(MenuClosureTarget.perform(_:)), keyEquivalent: "")
+        let item = NSMenuItem(title: title, action: #selector(MenuClosureTarget.invokeMenuCommand(_:)), keyEquivalent: "")
         item.target = target
         item.representedObject = target
         item.isEnabled = isEnabled
@@ -469,7 +633,8 @@ private final class MenuClosureTarget: NSObject {
         self.action = action
     }
 
-    @objc func perform(_ sender: Any?) {
+    // Avoid NSObject.perform(_:) which interprets the menu item as a selector.
+    @objc func invokeMenuCommand(_ sender: NSMenuItem) {
         action()
     }
 }
@@ -624,7 +789,7 @@ struct CommandIconButton: View {
 }
 
 enum CommandSymbol {
-    case new, cut, copy, paste, rename, share, delete, sort, view, details
+    case new, cut, copy, paste, rename, share, delete, sort, view, filter, details
 }
 
 /// Two-color strokes on a 16-point grid. Keep pixel-aligned edges on both
@@ -700,6 +865,10 @@ private struct CommandIcon: View {
             case .view:
                 box(1.5, 2.5, 13, 9)
                 line([(3.5, 13.5), (12.5, 13.5)])
+            case .filter:
+                line([(1, 3), (15, 3)])
+                line([(3.5, 8), (12.5, 8)])
+                line([(6, 13), (10, 13)], accent)
             case .details:
                 box(0.5, 2.5, 15, 11)
                 line([(9.5, 3), (9.5, 13)], accent)

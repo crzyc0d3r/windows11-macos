@@ -331,11 +331,12 @@ public final class RunningAppsModel {
                     NSWorkspace.shared.openApplication(at: url, configuration: openCfg)
                 }
                 onWindowsMutated?()
-            } else if running.bundleIdentifier == frontmostBundleID {
-                if let fw = AccessibilityBridge.focusedWindow(for: pid), !fw.isMinimized {
+            } else if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                // Focus can change between the periodic taskbar refresh and
+                // this click. A missing AX focus must not hide every window.
+                if let fw = AccessibilityBridge.focusedWindow(for: pid, fallbackToFirstVisible: false),
+                   !fw.isMinimized, !fw.isFullScreen {
                     AccessibilityBridge.setMinimized(fw.element, minimized: true)
-                } else {
-                    running.hide()
                 }
                 onWindowsMutated?()
             } else {

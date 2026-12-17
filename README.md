@@ -57,6 +57,7 @@ A full-width **48pt Acrylic/Mica taskbar** rendered per display (replaces Apple'
 - **Quick Settings Flyout (`Win+A`)**: Interactive Wi-Fi toggle/SSID, Bluetooth status, Dark/Light mode, Hide Top Menu Bar, Auto-Hide Taskbar, Per-Window Menu Bar toggle, Display Brightness slider, Volume slider + mute, Battery status, and live Accessibility / Input Monitoring permission status.
 - **Brightness** follows the taskbar that opened Quick Settings. Displays with writable backlights use hardware brightness. Other monitors use a click-through software dimmer from 25% to 100%. Set it to 100%, disconnect the display or quit the shell to remove it.
 - **Clock & Calendar Flyout (`Win+N`)**: Live clock, date, and interactive month calendar grid.
+- **Snipping Tool** starts with `Win+Shift+S`. Choose an area or window and select photo or video. Once recording starts, the timer and Stop button appear in the taskbar. Click Stop or press `Win+Shift+S` again to save. Right-click the timer to discard. Click **Edit capture** after saving or open Snipping Tool from Start to edit the latest capture. Selection, saving and recording leave the foreground app in focus.
 - **Show Desktop Sliver (`Win+D`)** & **Taskbar Settings** right-click menu.
 
 ### 2. Windows 11 Start Menu (`Win` / Start Button)
@@ -66,28 +67,40 @@ A full-width **48pt Acrylic/Mica taskbar** rendered per display (replaces Apple'
 - User profile badge and **Power** menu (`Lock`, `Sleep`, `Restart`, `Shut down`, `Sign out`)
 
 ### 3. Per-Window Self-Contained Menu Bar, Window Snapping & Right-Side Controls (`— □ ✕`)
-`Win11Shell` docks a **34-point bar** above supported third-party windows and manages their frames via `AXUIElement`. File Explorer draws its own controls in the tab row. Snapping and maximizing Explorer reserve space for the bottom taskbar and leave the top of the usable screen available for tabs.
+`Win11Shell` uses a **34-point bar** with right-side controls and light and dark appearances. If Accessibility identifies a plain native title and a clear content boundary, the shell places its controls over that title. It reserves a separate row for tabs, toolbars and windows with uncertain layouts. File Explorer draws its own controls in the tab row.
 - **App menus** follow the focused window's enabled macOS menus. Extra menus collapse into `•••`. Confirmation dialogs and sheets omit the app menus and maximize controls.
-- **Native button covers** match the visible toolbar around each button row. The shell samples the screen above and below the buttons to follow translucent tints, then blends the outer two points into the toolbar.
-- **Custom Window Snapper (`WindowSnapManager`)**: Supports `Win+Arrow` snapping, drag-to-edge/corner snapping with a translucent Windows 11 snap preview overlay, per-window restore frames, and automatic startup normalization of visible windows into the Windows 11 work area.
-- **Moving and resizing** use a thin outline. Drag the strip to move a window or an outside edge or corner to resize it. Both upper handles follow the outer edges of the title bar down to the native window. The app keeps its contents visible until release, when the shell applies the new size once and anchors the opposite corner. Double-click the strip to maximize or restore a supported window.
+- **Closing and overlapping windows** use the process and window numbers from Window Server to match controls to visible windows. Pressing Close removes the caption and native button cover together. The shell checks again if the app cancels the close.
+- **Native button covers** match the visible toolbar around each button row. The shell samples the same row on either side of the buttons to avoid picking up a light toolbar underneath a dark title. It uses the caption color until a reliable sample is available.
+- **Custom Window Snapper (`WindowSnapManager`)** supports `Win+Arrow` and drag-to-edge snapping. A thin outline behind the window previews the target without blurring the desktop. Releasing at the edge applies the snap. The shell saves each window’s restore frame and fits visible windows into the Windows 11 work area at startup.
+- **Moving windows** uses the replacement title bar. The shell blocks movement from the original title while passing through native tabs, fields and toolbar buttons. With Screen Recording access, hovering over the draggable area prepares a short-lived image of the window and its controls and the desktop immediately behind it. These images stay in memory. During a drag the document and controls move as a single still image. The app receives its new position on release. When the window starts partly off-screen, the shell captures its document and controls separately and combines them before moving. If capture is unavailable or too slow, the shell moves the live window and follows its confirmed position. It pauses taskbar previews and periodic system checks during the drag. Pulling a maximized window down restores it under the same point on the bar. Double-click to maximize or restore a supported window.
+- **Resizing** starts on the outer frame. The top handles and their cursors stop at the bottom of the shell caption. A thin outline follows the pointer. The shell applies the new size on release and anchors the opposite corner.
 - **Right-side caption buttons** follow the actions available on each window.
   - `—` Minimize window
-  - `□` / `❐` Maximize/Restore + **Windows 11 Snap Layouts** hover picker (`50/50`, `66/34`, quadrants)
+  - `□` / `❐` Maximize/Restore for windows with native Zoom and room to grow in both dimensions, with a **Windows 11 Snap Layouts** hover picker (`50/50`, `66/34`, quadrants)
   - `✕` Close window / **quit app on last window** (keeping background tray apps like Outlook, Teams, WhatsApp, OneDrive, and Tailscale alive)
 
 ### 4. macOS Dock, Top Menu Bar & Finder Suppression
 - Hides Apple's native Dock (`autohide=true`, `autohide-delay=1000`, `autohide-time-modifier=0`, `no-bouncing=true`).
-- With menu bar auto-hide and replacement bars enabled, the desktop extends to the top edge on displays without a notch. The pointer stays two points below exposed edges, or ten points during a title drag, and can still cross into a display above. A background check maintains this inset while an app is busy. On macOS 26 and later, an unobstructed sample of the desktop can mask the menu during an edge reveal. The shell skips the cover when a window occupies the top edge. Native fullscreen apps keep the entire screen.
+- Explorer and floating windows reserve the upper 34 points or the larger system inset. Maximizing a covered app on a flat display puts the shell controls in this space, flush with the top. Displays with a camera housing retain their safe area. A full-screen app can still use the whole display.
+- The pointer guard corrects an upward approach once. Sideways or downward motion cancels pending menu dismissal, and a shared edge stays open for crossing displays. A stationary pointer can be moved below a confirmed menu reveal once. On external screens the shell shows a verified desktop sample only while the native menu is visible.
+- Explorer requests a hidden menu while the shell runs. It temporarily switches to auto-hide during minimization and until the last minimized Explorer window returns or closes, so the Dock can perform the minimize operation.
 - Sets `FileExplorer.app` (`com.hackedple.fileexplorer`) as the default folder handler (`NSFileViewer`), disables Finder desktop (`CreateDesktop=false`), enables `QuitMenuItem`, and intercepts Finder activations at runtime to redirect straight to `FileExplorer.app`.
 
 ### 5. Windows 11 File Explorer (`FileExplorer.app`)
+- **Home** has a **Filter** menu for Word, Excel, PowerPoint, images, PDFs and videos. Filtering affects Favorites and Recent, keeps Quick access visible and resets when you leave Home. Choose **All file types** to clear it. Drag from empty space across any of the three sections to select items. Shrinking the rectangle removes items from the selection. The same file in Favorites and Recent counts once. **… → Options** opens Folder Options & Appearance on Home and in folders.
+- **This PC** supports single-click selection for folders, drives, cloud locations and Network. Use Shift to select a range, Command to toggle a tile, and Return or a double-click to open it. Click empty space to clear selection. The single-click-to-open preference is honored.
+- **This PC → Docker** lists running local containers as drives. Create files and folders with **New**, double-click a text file to edit and save with Command+S, or right-click to rename, move, copy or delete an item. Use Cut, Copy and Paste within a drive. Drag, paste or **Import** local files and folders into a container. **Copy to Mac** exports a file or folder. Transfers stop if the destination name is already in use.
+- **Docker writes** use the container’s configured user. Changes inside writable bind mounts and volumes affect the underlying files. Deletion requires confirmation and bypasses Trash. The editor supports UTF-8 files up to 4 MiB and checks for changes before saving. Browsing requires `/bin/sh`, writes require common Unix file utilities, and folder imports require `tar` in the container. Explorer uses the existing local Docker CLI and socket and does not start Docker or containers.
+- **Tailscale** in the sidebar lists other machines visible to the local Tailscale client. Expand it or open the page to see status and filter by name, IP address or operating system. Select a machine and choose **Browse shares…** to connect to SMB file shares through macOS. The remote machine must be online, allow SMB access and have file sharing enabled. macOS handles sign-in and share selection. Explorer opens the selected shares in tabs. Discovery reads local status and never connects to peers automatically.
 - **Window controls** share the 40-point tab row. Drag the free space to move the window, double-click to maximize or restore, or hover over maximize to select a Snap Layout. Tabs support drag-and-drop reordering and moving to a new window.
+- **Docking tabs and windows** lets you split any pane repeatedly. To split a pane that has only one tab, first open another with **+**. Drag a tab label into the file list, towards its top, bottom, left or right edge. Release when the preview highlights the half you want. Repeat within any resulting pane. You can also move a tab from another pane or window. To dock an entire window with all its tabs and splits, drag the empty part of its title bar to a pane edge in another Explorer window. Drag a divider to resize the panes.
+- **Managing panes** works from each pane’s tab strip. Right-click a tab to choose a split direction, or drop it in another pane’s center or tab strip to join that group. Closing the last tab in a pane removes its divider. **Merge tabs** puts all groups back on one strip. The address bar, commands and inspector follow the focused pane. Restoring a saved session reopens all tabs on one strip.
 - **Dragging** moves Explorer with the pointer. A snap preview appears behind the window only at a screen edge. Releasing at the upper edge maximizes Explorer without starting a native desktop drag. Launching Explorer with `--restore-session` reopens the saved tabs once and keeps the normal startup preference.
 - **Navigation** uses a 48-point address row with breadcrumbs, an editable path and scoped search. The sidebar shows pinned folders and mounted drives. Use Up at a drive root to return to **This PC**.
-- **View** offers four icon sizes, List, Details, Tiles and Content, with optional grouping and checkboxes. Large folder icons can show the first visible local file's type. Use the Details button for file information or **View → Show → Preview pane** for previews.
+- **View** offers Extra large, Large, Medium and Small icons, List, Details, Tiles and Content. **Small icons** arranges items in rows across the window. **List** fills columns from top to bottom. Choose **View → Details pane** (Option+Shift+P) for file information or **View → Preview pane** (Option+P) for previews. **View → Show** controls the navigation pane, compact spacing, item check boxes, file name extensions and hidden items.
 - **Destinations** include Home, This PC, Gallery, Network and Trash. Drive names come from macOS.
-- **Real Filesystem Engine**: Live `DispatchSource` watching, async copy/move, `/usr/bin/ditto` ZIP compress & extract, Undo/Redo stack, and bidirectional `NSPasteboard` cut/copy/paste.
+- **Compress to** appears in the right-click and **…** menus. Select files or folders and choose ZIP, 7z or TAR. **Additional options…** lets you set the name, destination, format, method and compression level where supported. Explorer uses the built-in macOS `ditto` and `tar` tools. Choose **Extract all** to unpack an archive.
+- **File operations** include live `DispatchSource` watching, asynchronous copy and move, Undo/Redo and bidirectional `NSPasteboard` cut/copy/paste.
 
 ---
 
@@ -118,7 +131,7 @@ On the built-in MacBook keyboard, macOS's native `/usr/bin/hidutil` swaps `Optio
 | `Win+I` | Open System Settings |
 | `Win+L` | Lock Screen (`Ctrl+Cmd+Q`) |
 | `Win+Tab` | Open Task View (Mission Control) |
-| `Win+Shift+S` | Interactive Snipping Tool (clipboard screenshot) |
+| `Win+Shift+S` | Start a snip or stop and save a screen recording |
 | `Win+.` | Emoji & Symbols picker |
 | `Ctrl+Shift+Esc` | Task Manager (Activity Monitor) |
 | `Alt+Tab` / `Alt+Shift+Tab` | Custom live-thumbnail window switcher (`Win11Shell`) |
@@ -191,6 +204,8 @@ swift test
 ./scripts/build-app.sh
 ./build/FileExplorer.app/Contents/MacOS/FileExplorerApp --smoke-test
 
-# Render 11 offscreen scenarios with temporary fixtures, including 11_drive_dark.png
+# Render 21 offscreen scenarios with temporary fixtures, including Tailscale and Docker
 ./build/FileExplorer.app/Contents/MacOS/FileExplorerApp --snapshot-dir build/snapshots
 ```
+
+Docker and Tailscale are optional integrations. The default tests use local fixtures. Set `FILE_EXPLORER_TEST_DOCKER=1` or `FILE_EXPLORER_TEST_TAILSCALE=1` to include live discovery. The separate Docker write test runs only when `FILE_EXPLORER_DOCKER_FIXTURE_ID` is the full ID of a disposable test container named with the prefix `explorer-rw-test-`. It uses a unique folder under `/tmp` inside that container.

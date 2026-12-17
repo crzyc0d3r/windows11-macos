@@ -6,6 +6,7 @@ import SwiftUI
 public struct IconGridViews: View {
     public let store: ExplorerStore
     public let onFocusCanvas: () -> Void
+    private let onListRowCountChange: (Int) -> Void
     public let onColumnCountChange: (Int) -> Void
 
     @Environment(\.fluentTheme) private var theme
@@ -16,10 +17,12 @@ public struct IconGridViews: View {
     public init(
         store: ExplorerStore,
         onFocusCanvas: @escaping () -> Void = {},
+        onListRowCountChange: @escaping (Int) -> Void = { _ in },
         onColumnCountChange: @escaping (Int) -> Void = { _ in }
     ) {
         self.store = store
         self.onFocusCanvas = onFocusCanvas
+        self.onListRowCountChange = onListRowCountChange
         self.onColumnCountChange = onColumnCountChange
     }
 
@@ -34,40 +37,42 @@ public struct IconGridViews: View {
         return EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12)
     }
 
+    private var compactRowHeight: CGFloat { store.settings.compactView ? 22 : 28 }
+
     public var body: some View {
         GeometryReader { geo in
             let availableWidth = max(120, geo.size.width - gridInsets.leading - gridInsets.trailing)
             let columnCount = computedColumnCount(for: availableWidth)
+            let isList = viewMode == .list
+            let availableHeight = geo.size.height - gridInsets.top - gridInsets.bottom
+            let rows = max(1, Int(availableHeight / compactRowHeight))
 
             ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        if !store.groupedSections.isEmpty {
-                            ForEach(store.groupedSections) { section in
-                                let isCollapsed = collapsedSectionIDs.contains(section.id)
-                                Win11SectionHeader(
-                                    title: section.title,
-                                    count: section.items.count,
-                                    isCollapsed: isCollapsed
-                                ) {
-                                    if isCollapsed {
-                                        collapsedSectionIDs.remove(section.id)
-                                    } else {
-                                        collapsedSectionIDs.insert(section.id)
+                ScrollView(isList ? .horizontal : .vertical) {
+                    if isList {
+                        listColumns(rows: rows, width: min(availableWidth, 220))
+                            .padding(gridInsets)
+                            .frame(minHeight: geo.size.height, alignment: .topLeading)
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 12) {
+                            if store.groupedSections.isEmpty {
+                                itemsContainer(items: store.currentItems, availableWidth: availableWidth)
+                            } else {
+                                ForEach(store.groupedSections) { section in
+                                    sectionHeader(section)
+                                    if !collapsedSectionIDs.contains(section.id) {
+                                        itemsContainer(items: section.items, availableWidth: availableWidth)
                                     }
                                 }
-
-                                if !isCollapsed {
-                                    itemsContainer(items: section.items, availableWidth: availableWidth)
-                                }
                             }
-                        } else {
-                            itemsContainer(items: store.currentItems, availableWidth: availableWidth)
                         }
+                        .padding(gridInsets)
+                        .frame(width: geo.size.width, alignment: .topLeading)
                     }
-                    .padding(gridInsets)
-                    .frame(minWidth: geo.size.width, alignment: .topLeading)
                 }
+                // Rebuild lazy tracks when switching modes. A URL may be
+                // identical in Tiles and Small icons but have different bounds.
+                .id(viewMode)
                 .onChange(of: store.activeTab.anchorURL) { _, newAnchor in
                     if let newAnchor {
                         withAnimation(.easeOut(duration: 0.12)) {
@@ -75,105 +80,124 @@ public struct IconGridViews: View {
                         }
                     }
                 }
+                .onChange(of: viewMode, initial: true) { _, _ in
+                    if let anchor = store.activeTab.anchorURL {
+                        proxy.scrollTo(anchor)
+                    }
+                }
             }
-            .onAppear {
-                onColumnCountChange(columnCount)
+            .onChange(of: columnCount, initial: true) { _, count in
+                onColumnCountChange(count)
             }
-            .onChange(of: columnCount) { _, newCount in
-                onColumnCountChange(newCount)
+            .onChange(of: isList ? rows : 1, initial: true) { _, count in
+                onListRowCountChange(count)
             }
         }
         .background(theme.palette.contentCanvas)
+    }
+
+    private func sectionHeader(_ section: ExplorerSection) -> some View {
+        let collapsed = collapsedSectionIDs.contains(section.id)
+        return Win11SectionHeader(title: section.title, count: section.items.count, isCollapsed: collapsed) {
+            if collapsed { collapsedSectionIDs.remove(section.id) }
+            else { collapsedSectionIDs.insert(section.id) }
+        }
+    }
+
+    // List fills each column from top to bottom. Small icons uses the same
+    // compact cell but fills rows left to right and scrolls vertically.
+    private func listColumns(rows: Int, width: CGFloat) -> some View {
+        let tracks = Array(repeating: GridItem(.fixed(compactRowHeight), spacing: 0), count: rows)
+        return LazyHGrid(rows: tracks, alignment: .top, spacing: 8) {
+            if store.groupedSections.isEmpty {
+                ForEach(store.currentItems) { item in
+                    listCompactCell(item).frame(width: width).id(item.url)
+                }
+            } else {
+                ForEach(store.groupedSections) { section in
+                    Section {
+                        if !collapsedSectionIDs.contains(section.id) {
+                            ForEach(section.items) { item in
+                                listCompactCell(item).frame(width: width).id(item.url)
+                            }
+                        }
+                    } header: {
+                        sectionHeader(section)
+                    }
+                }
+            }
+        }
     }
 
     @ViewBuilder
     private func itemsContainer(items: [FileItem], availableWidth: CGFloat) -> some View {
         switch viewMode {
         case .content:
-            LazyVStack(spacing: 4) {
+            LazyVStack(spacing: 0) {
                 ForEach(items) { item in
-                    contentRow(item)
+                    contentRow(item, showMetadata: availableWidth >= 420)
                         .id(item.url)
                 }
             }
 
-        case .list:
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 200, maximum: 260), spacing: 8)],
-                alignment: .leading,
-                spacing: 4
-            ) {
+        case .smallIcons, .tiles:
+            let isTile = viewMode == .tiles
+            let count = computedColumnCount(for: availableWidth)
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: count)
+            LazyVGrid(columns: columns, alignment: .leading, spacing: isTile ? 4 : 0) {
                 ForEach(items) { item in
-                    listCompactCell(item)
-                        .id(item.url)
+                    if isTile {
+                        tileCell(item).id(item.url)
+                    } else {
+                        listCompactCell(item).id(item.url)
+                    }
                 }
             }
 
-        case .tiles:
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 240, maximum: 280), spacing: 10)],
-                alignment: .leading,
-                spacing: 8
-            ) {
-                ForEach(items) { item in
-                    tileCell(item)
-                        .id(item.url)
-                }
-            }
-
-        case .extraLargeIcons, .largeIcons, .mediumIcons, .smallIcons, .details:
-            let spec = iconSpec(for: viewMode)
-            // Use the same column count for keyboard navigation and rendering.
-            // Keep large icons on a stable pitch while resizing the window.
-            let columns = spec.isLarge
-                ? Array(repeating: GridItem(.fixed(spec.cellWidth), spacing: spec.spacing),
-                        count: computedColumnCount(for: availableWidth))
-                : [GridItem(.adaptive(minimum: spec.cellWidth, maximum: spec.cellWidth + 16), spacing: spec.spacing)]
-            LazyVGrid(
-                columns: columns,
-                alignment: .leading,
-                spacing: spec.isLarge ? 1 : spec.spacing
-            ) {
+        case .extraLargeIcons, .largeIcons, .mediumIcons:
+            let spec = iconSpec(availableWidth: availableWidth)
+            let columns = Array(repeating: GridItem(.fixed(spec.cellWidth), spacing: spec.spacing, alignment: .top),
+                                count: computedColumnCount(for: availableWidth))
+            LazyVGrid(columns: columns, alignment: .leading, spacing: spec.isLarge ? 1 : spec.spacing) {
                 ForEach(items) { item in
                     iconGridCell(item, spec: spec)
                         .id(item.url)
                 }
             }
+
+        case .list, .details:
+            EmptyView() // List has a horizontal scroll axis. Details has its own table.
         }
     }
 
     private struct IconLayoutSpec {
         let cellWidth: CGFloat
         let iconSize: CGFloat
-        let spacing: CGFloat
-        let fontSize: CGFloat
-        let lineLimit: Int
+        let spacing: CGFloat = 8
         var isLarge: Bool { iconSize >= 96 }
     }
 
-    private func iconSpec(for mode: ViewMode) -> IconLayoutSpec {
-        switch mode {
-        case .extraLargeIcons:
-            return IconLayoutSpec(cellWidth: 180, iconSize: 158, spacing: 10, fontSize: 12, lineLimit: 2)
-        case .largeIcons:
-            return IconLayoutSpec(cellWidth: 132, iconSize: 104, spacing: 10, fontSize: 12, lineLimit: 2)
-        case .mediumIcons:
-            return IconLayoutSpec(cellWidth: 110, iconSize: 56, spacing: 8, fontSize: 12, lineLimit: 2)
-        case .smallIcons, .list, .details, .tiles, .content:
-            return IconLayoutSpec(cellWidth: 84, iconSize: 32, spacing: 6, fontSize: 11.5, lineLimit: 2)
+    private func iconSpec(availableWidth: CGFloat) -> IconLayoutSpec {
+        let size: CGFloat = switch viewMode {
+        case .extraLargeIcons: 256
+        case .largeIcons: 96
+        default: 48
         }
+        // A narrow split pane can be smaller than an extra large thumbnail.
+        let width = min(availableWidth, max(92, size + 24))
+        return IconLayoutSpec(cellWidth: width, iconSize: min(size, width - 16))
     }
 
     private func computedColumnCount(for availableWidth: CGFloat) -> Int {
         switch viewMode {
-        case .content, .details:
+        case .list, .content, .details:
             return 1
-        case .list:
-            return max(1, Int((availableWidth + 8) / 208))
         case .tiles:
-            return max(1, Int((availableWidth + 10) / 250))
-        case .extraLargeIcons, .largeIcons, .mediumIcons, .smallIcons:
-            let spec = iconSpec(for: viewMode)
+            return max(1, Int((availableWidth + 8) / 248))
+        case .smallIcons:
+            return max(1, Int((availableWidth + 8) / 208))
+        case .extraLargeIcons, .largeIcons, .mediumIcons:
+            let spec = iconSpec(availableWidth: availableWidth)
             return max(1, Int((availableWidth + spec.spacing) / (spec.cellWidth + spec.spacing)))
         }
     }
@@ -197,7 +221,7 @@ public struct IconGridViews: View {
                 if isRenaming {
                     InlineRenameField(
                         item: item,
-                        font: .systemFont(ofSize: spec.fontSize),
+                        font: .systemFont(ofSize: 12),
                         alignment: .center,
                         onCommit: { newName in
                             store.commitInlineRename(for: item.url, newName: newName)
@@ -209,10 +233,10 @@ public struct IconGridViews: View {
                     .frame(height: 22)
                 } else {
                     Text(ExplorerViewFormatting.displayName(for: item, showExtensions: store.settings.showFileExtensions))
-                        .font(.system(size: spec.fontSize))
+                        .font(.system(size: 12))
                         .foregroundStyle(theme.palette.textPrimary)
                         .multilineTextAlignment(.center)
-                        .lineLimit(spec.lineLimit)
+                        .lineLimit(2)
                         .truncationMode(.middle)
                         .frame(maxWidth: .infinity)
                 }
@@ -264,7 +288,7 @@ public struct IconGridViews: View {
                 }
             }
 
-            FluentIconView(kind: .forItem(item), size: 18, isCut: isCut, isSymlink: item.isSymlink)
+            FluentIconView(kind: .forItem(item), size: 16, isCut: isCut, isSymlink: item.isSymlink)
 
             if isRenaming {
                 InlineRenameField(
@@ -284,7 +308,7 @@ public struct IconGridViews: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 8)
-        .frame(height: store.settings.compactView ? 24 : 28)
+        .frame(height: compactRowHeight)
         .background(
             RoundedRectangle(cornerRadius: theme.cornerRadiusSmall, style: .continuous)
                 .fill(cellBackground(isSelected: isSelected, isHovered: isHovered, isDropTargeted: isDropTargeted))
@@ -353,8 +377,9 @@ public struct IconGridViews: View {
 
             Spacer(minLength: 0)
         }
-        .padding(8)
-        .frame(width: 240, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, store.settings.compactView ? 4 : 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
                 .fill(cellBackground(isSelected: isSelected, isHovered: isHovered, isDropTargeted: isDropTargeted))
@@ -376,7 +401,7 @@ public struct IconGridViews: View {
         )
     }
 
-    private func contentRow(_ item: FileItem) -> some View {
+    private func contentRow(_ item: FileItem, showMetadata: Bool) -> some View {
         let isSelected = store.activeTab.selectedURLs.contains(item.url)
         let isHovered = hoveredURL == item.url
         let isDropTargeted = dropTargetedURL == item.url
@@ -415,21 +440,23 @@ public struct IconGridViews: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            VStack(alignment: .trailing, spacing: 2) {
-                Text("Date modified: \(ExplorerViewFormatting.formattedDate(item.dateModified))")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(theme.palette.textSecondary)
-                    .lineLimit(1)
+            if showMetadata {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("Date modified: \(ExplorerViewFormatting.formattedDate(item.dateModified))")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.palette.textSecondary)
+                        .lineLimit(1)
 
-                Text(item.isDirectory ? (item.childCount.map { "\($0) items" } ?? "") : "Size: \(ExplorerViewFormatting.formattedSize(item.size))")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(theme.palette.textSecondary)
-                    .lineLimit(1)
+                    Text(item.isDirectory ? (item.childCount.map { "\($0) items" } ?? "") : "Size: \(ExplorerViewFormatting.formattedSize(item.size))")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.palette.textSecondary)
+                        .lineLimit(1)
+                }
+                .frame(width: 210, alignment: .trailing)
             }
-            .frame(width: 210, alignment: .trailing)
         }
         .padding(.horizontal, 12)
-        .frame(height: 56)
+        .frame(height: store.settings.compactView ? 48 : 60)
         .background(
             RoundedRectangle(cornerRadius: theme.cornerRadiusMedium, style: .continuous)
                 .fill(cellBackground(isSelected: isSelected, isHovered: isHovered, isDropTargeted: isDropTargeted))

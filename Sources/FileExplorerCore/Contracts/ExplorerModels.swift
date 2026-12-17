@@ -289,6 +289,8 @@ public enum ExplorerLocation: Sendable, Hashable, Codable {
     case thisPC
     case recycleBin
     case network
+    case tailscale
+    case docker(DockerLocation)
     case folder(URL)
     case search(query: String, scope: URL, filters: SearchFilters)
 
@@ -304,6 +306,10 @@ public enum ExplorerLocation: Sendable, Hashable, Codable {
             return "Trash"
         case .network:
             return "Network"
+        case .tailscale:
+            return "Tailscale"
+        case .docker(let location):
+            return location.title
         case .folder(let url):
             let standardized = url.standardizedFileURL
             if standardized.path == "/" {
@@ -321,7 +327,7 @@ public enum ExplorerLocation: Sendable, Hashable, Codable {
     public var supportsFolderLayout: Bool {
         switch self {
         case .folder, .recycleBin, .search: return true
-        case .home, .gallery, .thisPC, .network: return false
+        case .home, .gallery, .thisPC, .network, .tailscale, .docker: return false
         }
     }
 
@@ -348,6 +354,10 @@ public enum ExplorerLocation: Sendable, Hashable, Codable {
             return "Trash"
         case .network:
             return "Network"
+        case .tailscale:
+            return "Tailscale"
+        case .docker(let location):
+            return location.address
         case .folder(let url):
             return url.standardizedFileURL.path
         case .search(let query, let scope, _):
@@ -365,8 +375,10 @@ public enum ExplorerLocation: Sendable, Hashable, Codable {
             return .thisPC
         case .recycleBin:
             return .recycleBin
-        case .network:
+        case .network, .tailscale:
             return .network
+        case .docker:
+            return .externalDrive
         case .search:
             return .search
         case .folder(let url):
@@ -416,10 +428,14 @@ public enum ViewMode: String, Sendable, Hashable, Codable, CaseIterable {
 
     public var iconSystemName: String {
         switch self {
-        case .extraLargeIcons, .largeIcons, .mediumIcons:
+        case .extraLargeIcons:
+            return "square"
+        case .largeIcons:
             return "square.grid.2x2"
-        case .smallIcons:
+        case .mediumIcons:
             return "square.grid.3x3"
+        case .smallIcons:
+            return "list.bullet.below.rectangle"
         case .list:
             return "list.bullet"
         case .details:
@@ -549,7 +565,10 @@ public struct SidebarTreeNode: Identifiable, Sendable, Hashable {
 
 public struct ExplorerTab: Identifiable, Sendable, Hashable, Codable {
     public let id: UUID
-    public var location: ExplorerLocation
+    public var location: ExplorerLocation {
+        didSet { if location != .home { homeFilter = nil } }
+    }
+    package var homeFilter: HomeFileTypeFilter?
     public var title: String
     public var backStack: [ExplorerLocation]
     public var forwardStack: [ExplorerLocation]
@@ -881,6 +900,7 @@ public enum ContextMenuTarget: Sendable, Hashable {
     case selection([FileItem])
     case background(ExplorerLocation)
     case sidebarItem(URL)
+    case thisPCItem(ExplorerLocation)
     case tab(UUID)
 }
 

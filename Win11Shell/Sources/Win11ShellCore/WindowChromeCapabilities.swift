@@ -16,7 +16,7 @@ public struct WindowChromeCapabilities: Equatable, Sendable {
     public static let standard = WindowChromeCapabilities(
         closeEnabled: true, minimizeEnabled: true, zoomEnabled: true
     )
-    public static let buttonWidth: CGFloat = 42
+    public static let buttonWidth: CGFloat = 46
 
     /// A missing button is distinct from one explicitly disabled by the app.
     public init(
@@ -24,7 +24,9 @@ public struct WindowChromeCapabilities: Equatable, Sendable {
         isModal: Bool = false, hasAttachedSheet: Bool = false,
         closeEnabled: Bool? = nil, minimizeEnabled: Bool? = nil,
         zoomEnabled: Bool? = nil, fullScreenEnabled: Bool? = nil,
-        isResizable: Bool? = nil, isFileExplorer: Bool = false, nativeMinimumSize: CGSize = .zero
+        isResizable: Bool? = nil, isFileExplorer: Bool = false,
+        nativeMinimumSize: CGSize = .zero, nativeMaximumSize: CGSize = .zero,
+        ownerBundleID: String? = nil
     ) {
         self.nativeMinimumSize = nativeMinimumSize
         isDialog = isModal || hasAttachedSheet || role == "AXSheet"
@@ -35,11 +37,21 @@ public struct WindowChromeCapabilities: Equatable, Sendable {
         let hiddenByExplorer = isFileExplorer && showsAppMenus
         allowsClose = !hasAttachedSheet && (closeEnabled ?? hiddenByExplorer)
         allowsMinimize = !isDialog && (minimizeEnabled ?? hiddenByExplorer)
-        let canZoom = zoomEnabled == true || fullScreenEnabled == true
-            || (hiddenByExplorer && zoomEnabled == nil && fullScreenEnabled == nil)
-        allowsMaximize = !isDialog && canZoom && isResizable != false
-        // Some windows expose AXSize as writable without offering a zoom button.
-        allowsResize = !isDialog && (isResizable ?? canZoom)
+        // AXFullScreenButton can put the app in another Space. Only native
+        // Zoom indicates that a window can expand on the current desktop.
+        let canZoom = zoomEnabled ?? (hiddenByExplorer && fullScreenEnabled == nil)
+        let fixedWidth = nativeMinimumSize.width > 0 && nativeMaximumSize.width == nativeMinimumSize.width
+        let fixedHeight = nativeMinimumSize.height > 0 && nativeMaximumSize.height == nativeMinimumSize.height
+        // System Settings can report a height-only Zoom and writable AXSize
+        // without publishing its fixed width. Honor a measured width range.
+        let unknownSettingsWidth = ownerBundleID == "com.apple.systempreferences"
+            && !(nativeMinimumSize.width > 0 && nativeMaximumSize.width > nativeMinimumSize.width)
+        allowsMaximize = showsAppMenus && canZoom && isResizable != false
+            && !fixedWidth && !fixedHeight && !unknownSettingsWidth
+        // A fixed-width window can still resize vertically, and some apps
+        // expose writable AXSize without any native green button.
+        allowsResize = !isDialog && !(fixedWidth && fixedHeight)
+            && (isResizable ?? (canZoom || fullScreenEnabled == true))
     }
 
     /// Preserve an already smaller dimension until the user expands it.

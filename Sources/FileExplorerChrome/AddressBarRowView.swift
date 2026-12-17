@@ -25,6 +25,7 @@ struct AddressBarRowView: View {
                 breadcrumbAddressPill
                     .frame(maxWidth: .infinity)
                 searchBox
+                    .disabled(store.activeTab.location.dockerLocation != nil)
                     .frame(width: min(560, max(190, (row.size.width / 4).rounded())))
             }
             .padding(.horizontal, 11)
@@ -173,6 +174,8 @@ struct AddressBarRowView: View {
         case .gallery: return "photo.on.rectangle"
         case .recycleBin: return "trash"
         case .network: return "network"
+        case .tailscale: return "point.3.connected.trianglepath.dotted"
+        case .docker: return "shippingbox"
         case .search: return "magnifyingglass"
         case .folder, .thisPC: return "desktopcomputer"
         }
@@ -233,7 +236,14 @@ struct AddressBarRowView: View {
                         breadcrumbSegmentButton(segment)
 
                         if index < layout.visibleSegments.count - 1 || segment.folderURL != nil {
-                            chevronPopoverButton(for: segment)
+                            if segment.location.dockerLocation != nil {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .frame(width: 20)
+                                    .accessibilityHidden(true)
+                            } else {
+                                chevronPopoverButton(for: segment)
+                            }
                         }
                     }
 
@@ -496,6 +506,14 @@ struct AddressBarRowView: View {
             return [BreadcrumbSegment(id: "trash", title: "Trash", location: .recycleBin, folderURL: nil)]
         case .network:
             return [BreadcrumbSegment(id: "network", title: "Network", location: .network, folderURL: nil)]
+        case .tailscale:
+            return [BreadcrumbSegment(id: "tailscale", title: "Tailscale", location: .tailscale, folderURL: nil)]
+        case .docker(let folder):
+            var ancestors = [ExplorerLocation.docker(folder)]
+            while let location = ancestors.last?.dockerLocation { ancestors.append(location.parent) }
+            return ancestors.reversed().map {
+                BreadcrumbSegment(id: $0.pathString, title: $0.displayTitle, location: $0, folderURL: nil)
+            }
         case .folder(let url):
             return folderSegments(for: url)
         case .search(let query, let scope, _):
@@ -633,6 +651,17 @@ private struct SiblingFoldersPopover: View {
         let items = choices
         ScrollView {
             VStack(alignment: .leading, spacing: 2) {
+                if segment.location == .thisPC {
+                    Button {
+                        onSelect(.docker(.root))
+                    } label: {
+                        Label("Docker", systemImage: "shippingbox")
+                            .font(.system(size: 12.5))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
+                }
                 if items.isEmpty {
                     Text("No subfolders")
                         .font(.system(size: 12))

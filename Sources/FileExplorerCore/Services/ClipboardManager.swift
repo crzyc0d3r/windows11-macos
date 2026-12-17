@@ -12,6 +12,15 @@ public final class ClipboardManager {
         self.lastManagedChangeCount = pasteboard.changeCount
     }
 
+    var changeCount: Int { pasteboard.changeCount }
+
+    // Only text leaves Explorer. The transfer uses the original in-memory
+    // container ID, never a path parsed from the system pasteboard.
+    func writeContainerPath(_ source: DockerLocation) {
+        clear()
+        pasteboard.setString(source.address, forType: .string)
+    }
+
     public func copy(urls: [URL]) -> ClipboardPayload? {
         guard !urls.isEmpty else { return nil }
         writeURLsToPasteboard(urls)

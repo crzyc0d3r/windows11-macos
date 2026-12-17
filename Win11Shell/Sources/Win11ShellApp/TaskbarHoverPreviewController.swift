@@ -32,11 +32,15 @@ public final class TaskbarHoverPreviewController {
         self.model = model
     }
 
+    private var canPreview: Bool {
+        !model.isUserInteractingWithWindow && NSEvent.pressedMouseButtons == 0
+    }
+
     public func handleHover(item: TaskbarAppItem, hovering: Bool, anchorScreenRect: NSRect) {
         showWork?.cancel()
         dismissWork?.cancel()
 
-        if hovering && item.isRunning {
+        if hovering && item.isRunning && canPreview {
             let work = DispatchWorkItem { [weak self] in
                 Task { @MainActor [weak self] in
                     await self?.showPreview(for: item, anchorScreenRect: anchorScreenRect)
@@ -69,7 +73,7 @@ public final class TaskbarHoverPreviewController {
     }
 
     private func showPreview(for item: TaskbarAppItem, anchorScreenRect: NSRect) async {
-        guard let pid = item.pid else { return }
+        guard canPreview, let pid = item.pid else { return }
         let axWindows = AccessibilityBridge.standardWindows(for: pid)
         guard !axWindows.isEmpty else { return }
 
@@ -80,9 +84,9 @@ public final class TaskbarHoverPreviewController {
         var previews: [HoverWindowPreviewItem] = []
         for (idx, win) in axWindows.prefix(6).enumerated() {
             let thumb = await AccessibilityBridge.captureWindowThumbnail(windowID: win.windowID)
+            guard canPreview, activeBundleID == item.bundleID else { return }
             previews.append(HoverWindowPreviewItem(index: idx, info: win, thumbnail: thumb))
         }
-        guard activeBundleID == item.bundleID else { return }
         state.windows = previews
 
         let width = CGFloat(min(previews.count, 4)) * 210 + 24

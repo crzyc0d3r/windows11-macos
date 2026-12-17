@@ -4,12 +4,12 @@ import FileExplorerInspector
 import SwiftUI
 import Testing
 
-/// Exercise actual SwiftUI controls in a transparent offscreen test panel.
-/// Events go directly to this panel and never enter the system event queue.
+/// Send events directly to transparent offscreen panels. AppKit tracks mouse
+/// gestures across the process, so a drag can interrupt another test's clicks.
 @MainActor
-@Suite("Explorer context menu")
-struct ContextMenuTests {
-    private final class TestPanel: NSPanel {
+@Suite("Explorer item and menu gestures", .serialized)
+struct ExplorerGestureTests {
+    final class TestPanel: NSPanel {
         override var isKeyWindow: Bool { true }
     }
 
@@ -47,8 +47,8 @@ struct ContextMenuTests {
             }
             try await Task.sleep(for: .milliseconds(30))
         }
-        func choose(parentY: CGFloat, childRow: Int) async throws {
-            store.showContextMenu(for: .background(folder))
+        func choose(parentY: CGFloat, childRow: Int, target: ContextMenuTarget? = nil) async throws {
+            store.showContextMenu(for: target ?? .background(folder))
             try await Task.sleep(for: .milliseconds(40))
             try await click(150, parentY)
             try await click(150, parentY)
@@ -67,5 +67,18 @@ struct ContextMenuTests {
         try await choose(parentY: 288, childRow: 0) // New > Folder (in memory)
         #expect(store.currentItems.count == itemCount + 1)
         #expect(store.inlineRenamingURL != nil)
+
+        // A context menu can target a different set than the current keyboard selection.
+        store.inlineRenamingURL = nil
+        let items = Array(store.currentItems.prefix(2))
+        try #require(items.count == 2)
+        for (row, format) in ArchiveFormat.allCases.enumerated() {
+            let before = Set(store.currentItems.map(\.url))
+            try await choose(parentY: 280, childRow: row, target: .selection(items))
+            let added = store.currentItems.filter { !before.contains($0.url) }
+            #expect(added.map(\.fileExtension) == [format.rawValue.lowercased()])
+        }
+        try await choose(parentY: 282, childRow: 3, target: .selection(items))
+        #expect(store.compressionRequest?.urls == items.map(\.url))
     }
 }

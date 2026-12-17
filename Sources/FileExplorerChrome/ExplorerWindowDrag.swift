@@ -1,19 +1,36 @@
 import AppKit
+import FileExplorerCore
 import Win11ShellCore
 
 /// Screen coordinates stay in Cocoa's global space throughout the gesture.
-/// Explorer's integrated caption needs no additional space above its frame.
+/// The integrated caption belongs inside the work area, below the menu band.
 struct ExplorerWindowDrag {
     let start: CGPoint
     let frame: CGRect
     let minimum: CGSize
     let restoreSize: CGSize?
 
-    static func workArea(screen: CGRect, visible: CGRect, safeTop: CGFloat, taskbar: CGFloat) -> CGRect? {
-        let top = min(visible.maxY, screen.maxY - safeTop)
+    static func workArea(
+        screen: CGRect, visible: CGRect, safeTop: CGFloat, taskbar: CGFloat, menuHeight: CGFloat = 0
+    ) -> CGRect? {
+        // The notch, a visible menu and the shell reservation overlap.
+        let top = MenuBarEdgeGuard.workFrame(
+            screen: screen, visible: visible, safeTop: safeTop, menuHeight: menuHeight
+        ).maxY
         let bottom = max(visible.minY, screen.minY + taskbar)
         guard top > bottom, visible.width > 0 else { return nil }
         return CGRect(x: visible.minX, y: bottom, width: visible.width, height: top - bottom)
+    }
+
+    /// During a native top-edge resize, the bottom stays put. For ordinary
+    /// moves or restores, preserve the size unless it no longer fits.
+    static func belowMenu(
+        _ frame: CGRect, in area: CGRect, minimumHeight: CGFloat, resizing: Bool
+    ) -> CGRect {
+        guard frame.maxY > area.maxY else { return frame }
+        let requested = resizing ? area.maxY - frame.minY : frame.height
+        let height = max(minimumHeight, min(requested, area.height))
+        return CGRect(x: frame.minX, y: area.maxY - height, width: frame.width, height: height)
     }
 
     static func snap(_ zone: WindowSnapZone, in area: CGRect, minimum: CGSize) -> CGRect {
@@ -51,7 +68,7 @@ struct ExplorerWindowDrag {
         let top = min(area.maxY, max(area.minY + 40, point.y + (frame.maxY - start.y)))
         let origin = CGPoint(
             x: (point.x - size.width * fraction).rounded(),
-            y: (top - size.height).rounded()
+            y: min(area.maxY - size.height, (top - size.height).rounded())
         )
         return Placement(
             movingFrame: CGRect(origin: origin, size: size),
@@ -62,9 +79,15 @@ struct ExplorerWindowDrag {
 
 final class WindowDragNSView: NSView {
     weak var controls: ExplorerWindowControls?
+    weak var workspace: ExplorerWorkspace?
+    var pointerLocation: () -> CGPoint = { NSEvent.mouseLocation }
     private var drag: ExplorerWindowDrag?
     private var hasMoved = false
     private var snapPreview: NSPanel?
+    private(set) var dockPreview: NSPanel?
+    private var dockTarget: ExplorerDockHost.Target?
+    private var canDock = false
+    private var enableSnap = false
     private var wasMovable = true
 
     override var mouseDownCanMoveWindow: Bool { false }
@@ -77,7 +100,9 @@ final class WindowDragNSView: NSView {
             controls.toggleMaximize()
             return
         }
-        guard controls.shellRunning || ShellPresence.shared.isRunning else {
+        canDock = workspace != nil && ExplorerDockHost.hasOtherWindow(than: window)
+        enableSnap = controls.shellRunning || ShellPresence.shared.isRunning
+        guard enableSnap || canDock else {
             window.performDrag(with: event)
             return
         }
@@ -95,18 +120,34 @@ final class WindowDragNSView: NSView {
     override func mouseDragged(with event: NSEvent) {
         guard let window, let drag, let controls, controls.window === window else { return }
         // Queued event locations are relative to an older window origin.
-        let point = NSEvent.mouseLocation
+        let point = pointerLocation()
         guard hasMoved || drag.crossedThreshold(at: point),
               let placement = controls.dragPlacement(drag, at: point) else { return }
         hasMoved = true
         controls.move(to: placement.movingFrame)
 
-        guard let target = placement.snapFrame else {
+        if canDock, let workspace, let target = ExplorerDockHost.target(at: point, below: window, source: workspace) {
+            snapPreview?.orderOut(nil)
+            dockTarget = target
+            let frame = target.preview.insetBy(dx: 3, dy: 3)
+            let preview = dockPreview ?? Self.makeSnapPreview(frame, level: window.level)
+            dockPreview = preview
+            if preview.frame != frame { preview.setFrame(frame, display: true, animate: false) }
+            if !preview.isVisible {
+                preview.contentView?.layer?.borderWidth = 2
+                preview.contentView?.layer?.borderColor = NSColor.controlAccentColor.cgColor
+                preview.contentView?.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.26).cgColor
+                preview.order(.above, relativeTo: window.windowNumber)
+            }
+            return
+        }
+        clearDockPreview()
+        guard enableSnap, let target = placement.snapFrame else {
             if snapPreview?.isVisible == true { snapPreview?.orderOut(nil) }
             return
         }
         let frame = target.insetBy(dx: 7, dy: 7)
-        let panel = snapPreview ?? Self.makeSnapPreview(frame)
+        let panel = snapPreview ?? Self.makeSnapPreview(frame, level: window.level)
         snapPreview = panel
         if panel.frame != frame { panel.setFrame(frame, display: true, animate: false) }
         if !panel.isVisible { panel.order(.below, relativeTo: window.windowNumber) }
@@ -114,11 +155,17 @@ final class WindowDragNSView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         defer { cancelDrag() }
+        let point = pointerLocation()
         guard let window, let drag, hasMoved, let controls, controls.window === window,
-              let placement = controls.dragPlacement(drag, at: NSEvent.mouseLocation)
+              let placement = controls.dragPlacement(drag, at: point)
         else { return }
         snapPreview?.orderOut(nil)
-        controls.finishDrag(placement)
+        if let dockTarget, let workspace,
+           let drop = ExplorerDockHost.target(at: point, below: window, source: workspace),
+           drop.host === dockTarget.host, drop.edge == dockTarget.edge,
+           drop.commit(from: workspace, window: window) { return }
+        if enableSnap { controls.finishDrag(placement) }
+        else { controls.move(to: placement.movingFrame) }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -128,8 +175,21 @@ final class WindowDragNSView: NSView {
 
     @objc private func dragInterrupted(_ notification: Notification) { cancelDrag() }
 
+    private func clearDockPreview() {
+        dockTarget = nil
+        if dockPreview?.isVisible == true { dockPreview?.orderOut(nil) }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        guard let drag else { return }
+        controls?.move(to: drag.frame)
+        cancelDrag()
+    }
+
     private func cancelDrag() {
         guard drag != nil else { return }
+        clearDockPreview()
+        dockPreview = nil
         drag = nil
         hasMoved = false
         NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
@@ -138,11 +198,11 @@ final class WindowDragNSView: NSView {
         snapPreview = nil
     }
 
-    private static func makeSnapPreview(_ frame: CGRect) -> NSPanel {
+    private static func makeSnapPreview(_ frame: CGRect, level: NSWindow.Level) -> NSPanel {
         let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
-        panel.level = .normal
         panel.isFloatingPanel = false
+        panel.level = level
         panel.animationBehavior = .none
         panel.hasShadow = false
         panel.isOpaque = false

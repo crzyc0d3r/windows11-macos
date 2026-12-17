@@ -43,6 +43,10 @@ let package = Package(
         .testTarget(
             name: "Win11ShellUITests",
             dependencies: ["Win11ShellUI"]
+        ),
+        .testTarget(
+            name: "Win11ShellAppTests",
+            dependencies: ["Win11ShellApp", "Win11ShellCore"]
         )
     ]
 )

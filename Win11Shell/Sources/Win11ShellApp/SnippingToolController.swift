@@ -19,7 +19,7 @@ public final class SnippingToolState {
     public var countdownRemaining: Int = 0
     public var isRecordingArmed: Bool = false
     public var isRecordingActive: Bool = false
-    public var recordingElapsed: TimeInterval = 0
+    var isStartingRecording = false
     public var captureSystemAudio: Bool = true
     public var captureMicrophone: Bool = false
 }
@@ -130,6 +130,12 @@ private final class SnipEditorState {
     }
 }
 
+/// A snip can start over a background app. The very first press must work
+/// without requiring a key window, including presses on the SwiftUI controls.
+private final class SnipHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
 public final class SnippingToolController {
     private struct PendingRecordingSpec {
@@ -144,45 +150,71 @@ public final class SnippingToolController {
     private let editorState = SnipEditorState()
     private let videoRecorder = SnippingVideoRecorder()
 
-    private var overlayPanels: [CGDirectDisplayID: FocusableFloatingPanel] = [:]
+    private var overlayPanels: [CGDirectDisplayID: NonActivatingFloatingPanel] = [:]
     private var overlayStates: [CGDirectDisplayID: SnipScreenOverlayState] = [:]
     private var countdownPanel: NonActivatingFloatingPanel?
     private var recordingBorderPanel: NonActivatingFloatingPanel?
     private var recordingHUDPanel: NonActivatingFloatingPanel?
     private var editorPanel: FocusableFloatingPanel?
+    private var editorRestoreFrame: CGRect?
 
     private var pendingRecordingSpec: PendingRecordingSpec?
-    private var recordingTimer: Timer?
-    private var recordingStartUptime: TimeInterval = 0
+    private var isFinishingRecording = false
 
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
-    private var countdownWorkItem: DispatchWorkItem?
+    private var captureTask: Task<Void, Never>?
     private var toastClearWork: DispatchWorkItem?
-    private var shouldRestoreEditorOnCancel = false
+
+    var onResult: ((String, Bool) -> Void)?
+    var onRecordingChanged: ((Bool) -> Void)?
+    var isSelecting: Bool { !overlayPanels.isEmpty }
 
     public init(model: RunningAppsModel) {
         self.model = model
     }
 
+    /// The shell's caption tap must not start dragging or resizing a window
+    /// underneath a capture control. The click-through recording border is excluded.
+    func ownsMouseDown(at pointCocoa: CGPoint) -> Bool {
+        func contains(_ panel: NSPanel?) -> Bool {
+            guard let panel, panel.isVisible, !panel.isMiniaturized, !panel.ignoresMouseEvents else { return false }
+            return panel.frame.contains(pointCocoa)
+        }
+        if contains(countdownPanel) || contains(recordingHUDPanel)
+            || overlayPanels.values.contains(where: { contains($0) }) { return true }
+        guard let editorPanel, contains(editorPanel) else { return false }
+        return NSWindow.windowNumber(at: pointCocoa, belowWindowWithWindowNumber: 0) == editorPanel.windowNumber
+    }
+
+    func consumeEscape() -> Bool {
+        if sharedState.isCapturing {
+            cancelCapture()
+            return true
+        }
+        if sharedState.isRecordingArmed {
+            cancelVideoRecording()
+            return true
+        }
+        return false
+    }
+
     public func openEditorOrCapture() {
-        if sharedState.isRecordingArmed || sharedState.isRecordingActive {
+        guard !sharedState.isCapturing, !sharedState.isRecordingActive,
+              !sharedState.isStartingRecording, !isFinishingRecording else { return }
+        if sharedState.isRecordingArmed {
             recordingHUDPanel?.orderFrontRegardless()
             return
         }
-        if (editorState.baseImage != nil || editorState.videoURL != nil), let editorPanel {
-            if editorState.isVideoPreview {
-                editorState.isVideoPlaybackActive = true
-            }
-            editorPanel.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            installEditorShortcutMonitor()
+        if editorState.baseImage != nil || editorState.videoURL != nil {
+            presentEditorPanel()
             return
         }
         beginCapture()
     }
 
     public func beginCapture(mode: SnipCaptureMode? = nil) {
+        guard !isFinishingRecording, !sharedState.isStartingRecording else { return }
         if let mode {
             sharedState.mode = mode
         }
@@ -190,9 +222,7 @@ public final class SnippingToolController {
             sharedState.mode = .rectangle
         }
         if sharedState.isRecordingActive {
-            Task { @MainActor [weak self] in
-                await self?.stopActiveVideoRecording()
-            }
+            stopFromTaskbar()
             return
         }
         if sharedState.isRecordingArmed {
@@ -207,24 +237,34 @@ public final class SnippingToolController {
             editorState.isVideoPlaybackActive = false
         }
 
-        shouldRestoreEditorOnCancel = editorPanel?.isVisible ?? false
         editorPanel?.orderOut(nil)
 
+        // Keep the countdown, panel dismissal delay and per-screen snapshots
+        // in one cancellable operation. Escape also works between displays.
+        sharedState.isCapturing = true
+        installCaptureKeyMonitors()
         let delaySeconds = sharedState.delay.rawValue
         if delaySeconds > 0 {
-            startCountdown(seconds: delaySeconds)
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                Task { @MainActor [weak self] in
-                    await self?.captureScreensAndPresentOverlays()
-                }
+            sharedState.countdownRemaining = delaySeconds
+            showCountdownBadge()
+        }
+        captureTask = Task { [weak self] in
+            for remaining in (0..<delaySeconds).reversed() {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.sharedState.countdownRemaining = remaining
             }
+            guard !Task.isCancelled else { return }
+            self?.countdownPanel?.orderOut(nil)
+            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+            guard !Task.isCancelled else { return }
+            await self?.captureScreensAndPresentOverlays()
         }
     }
 
     public func cancelCapture() {
-        countdownWorkItem?.cancel()
-        countdownWorkItem = nil
+        captureTask?.cancel()
+        captureTask = nil
         countdownPanel?.orderOut(nil)
         sharedState.countdownRemaining = 0
 
@@ -235,44 +275,9 @@ public final class SnippingToolController {
         overlayStates.removeAll()
         sharedState.isCapturing = false
         removeCaptureKeyMonitors()
-        NSCursor.arrow.set()
-
-        if shouldRestoreEditorOnCancel, (editorState.baseImage != nil || editorState.videoURL != nil) {
-            shouldRestoreEditorOnCancel = false
-            presentEditorPanel()
-        }
     }
 
     // MARK: - Delay Countdown
-
-    private func startCountdown(seconds: Int) {
-        countdownWorkItem?.cancel()
-        sharedState.isCapturing = true
-        sharedState.countdownRemaining = seconds
-
-        installCaptureKeyMonitors()
-        showCountdownBadge()
-
-        func tick(_ remaining: Int) {
-            guard sharedState.isCapturing else { return }
-            sharedState.countdownRemaining = remaining
-            if remaining <= 0 {
-                countdownPanel?.orderOut(nil)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                    Task { @MainActor [weak self] in
-                        await self?.captureScreensAndPresentOverlays()
-                    }
-                }
-                return
-            }
-            let work = DispatchWorkItem {
-                tick(remaining - 1)
-            }
-            countdownWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: work)
-        }
-        tick(seconds)
-    }
 
     private func showCountdownBadge() {
         let size = NSSize(width: 196, height: 52)
@@ -288,7 +293,7 @@ public final class SnippingToolController {
             p.backgroundColor = .clear
             p.isOpaque = false
             p.hasShadow = true
-            p.contentView = NSHostingView(rootView: SnipCountdownPillView(
+            p.contentView = SnipHostingView(rootView: SnipCountdownPillView(
                 state: sharedState,
                 onCancel: { [weak self] in self?.cancelCapture() }
             ))
@@ -309,6 +314,7 @@ public final class SnippingToolController {
         let screens = NSScreen.screens
         guard !screens.isEmpty else {
             cancelCapture()
+            onResult?("No display available", false)
             return
         }
 
@@ -321,9 +327,9 @@ public final class SnippingToolController {
             guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
                 continue
             }
-            guard let cgImage = await AccessibilityBridge.captureDisplaySnapshot(displayID: displayID) else {
-                continue
-            }
+            let snapshot = await AccessibilityBridge.captureDisplaySnapshot(displayID: displayID)
+            guard !Task.isCancelled else { return }
+            guard let cgImage = snapshot else { continue }
 
             let screenCocoa = screen.frame
             let targets: [SnipWindowTarget] = onScreenWindows.compactMap { snap in
@@ -346,11 +352,9 @@ public final class SnippingToolController {
 
         guard !capturedScreens.isEmpty else {
             cancelCapture()
+            onResult?("Screen capture unavailable", false)
             return
         }
-
-        sharedState.isCapturing = true
-        installCaptureKeyMonitors()
 
         for item in capturedScreens {
             let state = SnipScreenOverlayState(
@@ -362,21 +366,21 @@ public final class SnippingToolController {
             )
             overlayStates[item.displayID] = state
 
-            let panel = FocusableFloatingPanel(
+            let panel = NonActivatingFloatingPanel(
                 contentRect: item.screen.frame,
-                styleMask: [.borderless],
+                styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
             panel.allowsNotchAreaPlacement = true
-            panel.hidesOnDeactivate = false
+            panel.acceptsMouseMovedEvents = true
             panel.level = .screenSaver
             panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
             panel.backgroundColor = .clear
             panel.isOpaque = false
             panel.hasShadow = false
             panel.appearance = NSAppearance(named: .darkAqua)
-            panel.contentView = NSHostingView(rootView: SnipOverlayView(
+            panel.contentView = SnipHostingView(rootView: SnipOverlayView(
                 sharedState: sharedState,
                 screenState: state,
                 onSelectOutputKind: { [weak self] kind in
@@ -413,20 +417,14 @@ public final class SnippingToolController {
                     self?.completeFullscreenCapture(from: state)
                 },
                 onCancel: { [weak self] in
-                    self?.cancelCapture()
+                    guard let self, self.overlayStates[state.displayID] === state else { return }
+                    self.cancelCapture()
                 }
             ))
             panel.setFrame(item.screen.frame, display: true)
-            panel.makeKeyAndOrderFront(nil)
+            panel.orderFrontRegardless()
             overlayPanels[item.displayID] = panel
         }
-
-        if let mouseScreen = screenForMouse(),
-           let mouseDID = mouseScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
-           let panel = overlayPanels[mouseDID] {
-            panel.makeKeyAndOrderFront(nil)
-        }
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func completeCapture(
@@ -434,6 +432,7 @@ public final class SnippingToolController {
         rectInView: CGRect,
         freeformPolygon: [CGPoint]?
     ) {
+        guard overlayStates[overlayState.displayID] === overlayState else { return }
         if sharedState.outputKind == .video {
             let bounds = CGRect(origin: .zero, size: overlayState.screenFrameCocoa.size)
             let clipped = rectInView.intersection(bounds)
@@ -445,7 +444,7 @@ public final class SnippingToolController {
                 ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == overlayState.displayID
             }
             let scale = min(2.0, matchingScreen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
-            tearDownOverlaysForCaptureCompletion()
+            cancelCapture()
             armVideoRecording(
                 displayID: overlayState.displayID,
                 screenFrameCocoa: overlayState.screenFrameCocoa,
@@ -479,11 +478,12 @@ public final class SnippingToolController {
             finalImage = cropped
         }
 
-        tearDownOverlaysForCaptureCompletion()
+        cancelCapture()
         deliverCapturedImage(finalImage)
     }
 
     private func completeFreeformCapture(from overlayState: SnipScreenOverlayState, polygonInView: [CGPoint]) {
+        guard overlayStates[overlayState.displayID] === overlayState else { return }
         let bounds = CGRect(origin: .zero, size: overlayState.screenFrameCocoa.size)
         let bbox = SnippingGeometry.freeformBoundingRect(points: polygonInView, clampedTo: bounds)
         guard bbox.width >= 4, bbox.height >= 4 else {
@@ -500,13 +500,14 @@ public final class SnippingToolController {
     }
 
     private func completeFullscreenCapture(from overlayState: SnipScreenOverlayState) {
+        guard overlayStates[overlayState.displayID] === overlayState else { return }
         if sharedState.outputKind == .video {
             let fullRect = CGRect(origin: .zero, size: overlayState.screenFrameCocoa.size)
             completeCapture(from: overlayState, rectInView: fullRect, freeformPolygon: nil)
             return
         }
         let full = overlayState.frozenImage
-        tearDownOverlaysForCaptureCompletion()
+        cancelCapture()
         deliverCapturedImage(full)
     }
 
@@ -525,12 +526,10 @@ public final class SnippingToolController {
             rectInDisplayPoints: rectInDisplayPoints
         )
         sharedState.isRecordingArmed = true
-        sharedState.isRecordingActive = false
-        sharedState.recordingElapsed = 0
 
         presentRecordingBorderPanel(screenFrameCocoa: screenFrameCocoa, rectInDisplayPoints: rectInDisplayPoints)
         presentRecordingHUDPanel(screenFrameCocoa: screenFrameCocoa, rectInDisplayPoints: rectInDisplayPoints)
-        installArmedRecordingEscMonitor()
+        installCaptureKeyMonitors()
     }
 
     private func presentRecordingBorderPanel(screenFrameCocoa: CGRect, rectInDisplayPoints: CGRect) {
@@ -564,7 +563,7 @@ public final class SnippingToolController {
             created.isOpaque = false
             created.hasShadow = false
             created.ignoresMouseEvents = true
-            created.contentView = NSHostingView(rootView: SnipRecordingRegionBorderView(state: sharedState))
+            created.contentView = NSHostingView(rootView: SnipRecordingRegionBorderView())
             recordingBorderPanel = created
             p = created
         }
@@ -573,7 +572,7 @@ public final class SnippingToolController {
     }
 
     private func presentRecordingHUDPanel(screenFrameCocoa: CGRect, rectInDisplayPoints: CGRect) {
-        let hudSize = NSSize(width: 344, height: 48)
+        let hudSize = NSSize(width: 242, height: 48)
         let rectTopCocoa = screenFrameCocoa.maxY - rectInDisplayPoints.minY
         let rectMidXCocoa = screenFrameCocoa.minX + rectInDisplayPoints.midX
         let maxHUDY = screenFrameCocoa.maxY - 46 - hudSize.height
@@ -605,14 +604,9 @@ public final class SnippingToolController {
             created.isOpaque = false
             created.hasShadow = true
             created.appearance = NSAppearance(named: .darkAqua)
-            created.contentView = NSHostingView(rootView: SnipRecordingHUDView(
+            created.contentView = SnipHostingView(rootView: SnipRecordingHUDView(
                 state: sharedState,
                 onStart: { [weak self] in self?.startArmedVideoRecording() },
-                onStop: { [weak self] in
-                    Task { @MainActor [weak self] in
-                        await self?.stopActiveVideoRecording()
-                    }
-                },
                 onToggleAudio: { [weak self] in
                     self?.sharedState.captureSystemAudio.toggle()
                 },
@@ -628,31 +622,10 @@ public final class SnippingToolController {
         p.orderFrontRegardless()
     }
 
-    private func installArmedRecordingEscMonitor() {
-        removeCaptureKeyMonitors()
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.sharedState.isRecordingArmed, !self.sharedState.isRecordingActive else {
-                return event
-            }
-            if event.keyCode == 53 {
-                self.cancelVideoRecording()
-                return nil
-            }
-            return event
-        }
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 {
-                Task { @MainActor [weak self] in
-                    guard let self, self.sharedState.isRecordingArmed, !self.sharedState.isRecordingActive else { return }
-                    self.cancelVideoRecording()
-                }
-            }
-        }
-    }
-
     private func startArmedVideoRecording() {
-        guard let spec = pendingRecordingSpec, !sharedState.isRecordingActive else { return }
-        removeCaptureKeyMonitors()
+        guard let spec = pendingRecordingSpec, sharedState.isRecordingArmed,
+              !sharedState.isStartingRecording else { return }
+        sharedState.isStartingRecording = true
 
         let fm = FileManager.default
         let dir = SnippingGeometry.defaultRecordingsDirectory(homeDirectory: fm.homeDirectoryForCurrentUser)
@@ -671,6 +644,8 @@ public final class SnippingToolController {
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.sharedState.isStartingRecording = false }
+            guard self.sharedState.isRecordingArmed else { return }
             do {
                 try await self.videoRecorder.startRecording(
                     displayID: spec.displayID,
@@ -681,90 +656,76 @@ public final class SnippingToolController {
                     captureMicrophone: captureMicrophone,
                     excludedWindowIDs: excludedWindowIDs,
                     onUnexpectedError: { [weak self] message in
-                        guard let self else { return }
+                        guard let self, self.sharedState.isRecordingActive || self.sharedState.isRecordingArmed else { return }
                         ShellLogger.log("SnippingTool unexpected recording error: \(message)")
                         self.tearDownRecordingUI()
-                        self.showToast("Recording error: \(message)")
-                        self.presentEditorPanel()
+                        self.onResult?("Recording interrupted", false)
                     }
                 )
-                self.sharedState.isRecordingActive = true
-                self.sharedState.recordingElapsed = 0
-                self.recordingStartUptime = ProcessInfo.processInfo.systemUptime
-                self.recordingTimer?.invalidate()
-                self.recordingTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.sharedState.isRecordingActive else { return }
-                        self.sharedState.recordingElapsed = max(0, ProcessInfo.processInfo.systemUptime - self.recordingStartUptime)
-                    }
+                // A permission prompt or ScreenCaptureKit setup can outlive Escape.
+                guard self.sharedState.isRecordingArmed else {
+                    await self.videoRecorder.cancelRecording()
+                    return
                 }
+                self.removeCaptureKeyMonitors()
+                self.sharedState.isRecordingArmed = false
+                self.sharedState.isRecordingActive = true
+                self.recordingBorderPanel?.orderOut(nil)
+                self.recordingHUDPanel?.orderOut(nil)
+                self.onRecordingChanged?(true)
             } catch {
+                guard self.sharedState.isRecordingArmed else { return }
                 ShellLogger.log("SnippingTool recording start failed: \(error.localizedDescription)")
                 self.tearDownRecordingUI()
-                self.showToast("Recording failed: \(error.localizedDescription)")
-                self.presentEditorPanel()
+                self.onResult?("Couldn’t start recording", false)
             }
         }
     }
 
-    private func stopActiveVideoRecording() async {
-        guard sharedState.isRecordingActive else { return }
-        recordingTimer?.invalidate()
-        recordingTimer = nil
+    func stopFromTaskbar() {
+        guard sharedState.isRecordingActive, !isFinishingRecording else { return }
+        isFinishingRecording = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isFinishingRecording = false }
+            do {
+                let outputURL = try await self.videoRecorder.stopRecording()
+                self.tearDownRecordingUI()
+                await self.deliverRecordedVideo(url: outputURL)
+            } catch {
+                ShellLogger.log("SnippingTool stop recording failed: \(error.localizedDescription)")
+                self.tearDownRecordingUI()
+                self.onResult?("Couldn’t save recording", false)
+            }
+        }
+    }
 
-        do {
-            let outputURL = try await videoRecorder.stopRecording()
-            tearDownRecordingUI()
-            await deliverRecordedVideo(url: outputURL)
-        } catch {
-            ShellLogger.log("SnippingTool stop recording failed: \(error.localizedDescription)")
-            tearDownRecordingUI()
-            showToast("Recording failed: \(error.localizedDescription)")
-            presentEditorPanel()
+    func discardFromTaskbar() {
+        guard sharedState.isRecordingActive, !isFinishingRecording else { return }
+        isFinishingRecording = true
+        Task { [weak self] in
+            guard let self else { return }
+            await self.videoRecorder.cancelRecording()
+            self.tearDownRecordingUI()
+            self.isFinishingRecording = false
+            self.onResult?("Recording discarded", false)
         }
     }
 
     private func cancelVideoRecording() {
-        removeCaptureKeyMonitors()
-        recordingTimer?.invalidate()
-        recordingTimer = nil
-        let wasActive = sharedState.isRecordingActive
+        guard sharedState.isRecordingArmed else { return }
         tearDownRecordingUI()
-        if wasActive || videoRecorder.isRecording {
-            Task { @MainActor [weak self] in
-                await self?.videoRecorder.cancelRecording()
-            }
-        }
-        if shouldRestoreEditorOnCancel, (editorState.baseImage != nil || editorState.videoURL != nil) {
-            shouldRestoreEditorOnCancel = false
-            presentEditorPanel()
-        }
     }
 
     private func tearDownRecordingUI() {
-        recordingTimer?.invalidate()
-        recordingTimer = nil
+        removeCaptureKeyMonitors()
         recordingBorderPanel?.orderOut(nil)
         recordingHUDPanel?.orderOut(nil)
+        let wasActive = sharedState.isRecordingActive
         sharedState.isRecordingActive = false
         sharedState.isRecordingArmed = false
-        sharedState.recordingElapsed = 0
         pendingRecordingSpec = nil
-    }
-
-    private func tearDownOverlaysForCaptureCompletion() {
-        countdownWorkItem?.cancel()
-        countdownWorkItem = nil
-        countdownPanel?.orderOut(nil)
-        for (_, p) in overlayPanels {
-            p.orderOut(nil)
-        }
-        overlayPanels.removeAll()
-        overlayStates.removeAll()
-        sharedState.isCapturing = false
-        shouldRestoreEditorOnCancel = false
-        removeCaptureKeyMonitors()
-        NSCursor.arrow.set()
+        if wasActive { onRecordingChanged?(false) }
     }
 
     private func deliverCapturedImage(_ image: CGImage) {
@@ -785,11 +746,33 @@ public final class SnippingToolController {
         editorState.showOCRDrawer = false
         editorState.ocrStatusMessage = nil
 
-        copyCurrentAssetToPasteboard()
-        let savedURL = autoSaveScreenshot(image: image)
-        editorState.savedFileURL = savedURL
-        showToast(savedURL != nil ? "Copied to clipboard • Saved to Pictures/Screenshots" : "Copied to clipboard")
-        presentEditorPanel()
+        editorState.savedFileURL = nil
+
+        // The window and keyboard taps run on the main thread. Encode a large
+        // screenshot once, away from those taps, and reuse the PNG for saving.
+        let clipboardVersion = NSPasteboard.general.changeCount
+        let date = Date()
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                let png = SnipImageRenderer.pngData(for: image)
+                let tiff = Self.tiffData(for: image)
+                let url = png.flatMap { Self.autoSaveScreenshot(png: $0, capturedAt: date) }
+                return (png, tiff, url)
+            }.value
+            // Preserve a more recent snip, crop, or copy from another app.
+            guard let self, self.editorState.baseImage === image else { return }
+            let (png, tiff, url) = result
+            self.editorState.savedFileURL = url
+            let copied = NSPasteboard.general.changeCount == clipboardVersion
+                && self.copyImageToPasteboard(png: png, tiff: tiff)
+            // A late photo result must never replace the recording stop button.
+            guard !self.sharedState.isRecordingActive else { return }
+            if copied {
+                self.onResult?(url != nil ? "Snip saved and copied" : "Snip copied", true)
+            } else {
+                self.onResult?(url != nil ? "Snip saved" : "Snip ready to edit", true)
+            }
+        }
     }
 
     private func deliverRecordedVideo(url: URL) async {
@@ -805,6 +788,11 @@ public final class SnippingToolController {
         editorState.showOCRDrawer = false
         editorState.ocrStatusMessage = nil
 
+        editorState.videoURL = url
+        editorState.savedFileURL = url
+        editorState.isVideoPlaybackActive = false
+        copyCurrentAssetToPasteboard()
+
         let asset = AVURLAsset(url: url)
         let durationSeconds = (try? await asset.load(.duration).seconds) ?? 0
         let naturalSize: CGSize
@@ -817,15 +805,9 @@ public final class SnippingToolController {
             naturalSize = .zero
         }
 
-        editorState.videoURL = url
         editorState.videoDuration = durationSeconds.isFinite ? max(0, durationSeconds) : 0
         editorState.videoDimensions = naturalSize
-        editorState.savedFileURL = url
-        editorState.isVideoPlaybackActive = true
-
-        copyCurrentAssetToPasteboard()
-        showToast("Video saved to Movies/Screen Recordings • Copied file")
-        presentEditorPanel()
+        onResult?("Recording saved and copied", true)
     }
 
     private func maskCGImageToPolygon(
@@ -875,6 +857,28 @@ public final class SnippingToolController {
 
     // MARK: - Editor Window
 
+    private func editorWorkArea(on screen: NSScreen) -> CGRect {
+        let height = AccessibilityBridge.primaryScreenHeight()
+        let frame = WindowChromeGeometry.maximizedAXFrame(
+            forScreenFrameCocoa: screen.frame, visibleFrameCocoa: screen.visibleFrame,
+            primaryScreenHeight: height, barHeight: 0,
+            taskbarHeight: CGFloat(model.config.taskbarHeight), safeAreaTopInset: screen.safeAreaInsets.top
+        )
+        return WindowChromeGeometry.axRectToCocoa(frame, primaryScreenHeight: height)
+    }
+
+    private func toggleEditorZoom() {
+        guard let panel = editorPanel, let screen = panel.screen else { return }
+        let area = editorWorkArea(on: screen)
+        if let previous = editorRestoreFrame, panel.frame == area {
+            editorRestoreFrame = nil
+            panel.setFrame(previous, display: true)
+        } else {
+            editorRestoreFrame = panel.frame
+            panel.setFrame(area, display: true)
+        }
+    }
+
     private func presentEditorPanel() {
         let screen = screenForMouse() ?? NSScreen.main ?? NSScreen.screens.first
         let defaultSize = NSSize(width: 920, height: 660)
@@ -888,8 +892,9 @@ public final class SnippingToolController {
             )
             p.minSize = NSSize(width: 680, height: 460)
             p.hidesOnDeactivate = false
-            p.level = .floating
-            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            p.isFloatingPanel = false
+            p.level = .normal
+            p.collectionBehavior = [.moveToActiveSpace]
             p.backgroundColor = .clear
             p.isOpaque = false
             p.hasShadow = true
@@ -923,16 +928,17 @@ public final class SnippingToolController {
                 },
                 onCopyOCRText: { [weak self] in self?.copyRecognizedText() },
                 onMinimize: { [weak p] in p?.miniaturize(nil) },
-                onZoomToggle: { [weak p] in p?.zoom(nil) },
+                onZoomToggle: { [weak self] in self?.toggleEditorZoom() },
                 onClose: { [weak self] in self?.closeEditor() }
             ))
             if let screen {
-                let vis = screen.visibleFrame
+                let vis = editorWorkArea(on: screen)
+                let size = NSSize(width: min(vis.width, defaultSize.width), height: min(vis.height, defaultSize.height))
                 let origin = NSPoint(
-                    x: vis.midX - defaultSize.width / 2,
-                    y: max(vis.minY + 48, vis.midY - defaultSize.height / 2)
+                    x: vis.midX - size.width / 2,
+                    y: vis.midY - size.height / 2
                 )
-                p.setFrame(NSRect(origin: origin, size: defaultSize), display: true)
+                p.setFrame(NSRect(origin: origin, size: size), display: true)
             }
             editorPanel = p
         }
@@ -940,6 +946,7 @@ public final class SnippingToolController {
         if editorState.isVideoPreview {
             editorState.isVideoPlaybackActive = true
         }
+        if editorPanel?.isMiniaturized == true { editorPanel?.deminiaturize(nil) }
         editorPanel?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         installEditorShortcutMonitor()
@@ -1041,30 +1048,43 @@ public final class SnippingToolController {
             pb.writeObjects([videoURL as NSURL])
             return
         }
-        guard let cg = renderedCompositeCGImage(),
-              let pngData = SnipImageRenderer.pngData(for: cg)
-        else {
-            return
-        }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        let item = NSPasteboardItem()
-        item.setData(pngData, forType: .png)
-        if let tiff = NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / 2.0, height: CGFloat(cg.height) / 2.0)).tiffRepresentation {
-            item.setData(tiff, forType: .tiff)
-        }
-        pb.writeObjects([item])
+        guard let cg = renderedCompositeCGImage() else { return }
+        _ = copyImageToPasteboard(png: SnipImageRenderer.pngData(for: cg), tiff: Self.tiffData(for: cg))
     }
 
-    private func autoSaveScreenshot(image: CGImage) -> URL? {
+    private nonisolated static func tiffData(for image: CGImage) -> Data? {
+        let size = NSSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
+        return NSImage(cgImage: image, size: size).tiffRepresentation
+    }
+
+    private func copyImageToPasteboard(png: Data?, tiff: Data?) -> Bool {
+        guard png != nil || tiff != nil else { return false }
+        let item = NSPasteboardItem()
+        if let png { item.setData(png, forType: .png) }
+        if let tiff { item.setData(tiff, forType: .tiff) }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        return pb.writeObjects([item])
+    }
+
+    private nonisolated static func autoSaveScreenshot(png: Data, capturedAt date: Date) -> URL? {
         let fm = FileManager.default
         let dir = SnippingGeometry.defaultScreenshotsDirectory(homeDirectory: fm.homeDirectoryForCurrentUser)
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            let url = dir.appendingPathComponent(SnippingGeometry.defaultScreenshotFilename())
-            guard let data = SnipImageRenderer.pngData(for: image) else { return nil }
-            try data.write(to: url, options: .atomic)
-            return url
+            let url = dir.appendingPathComponent(SnippingGeometry.defaultScreenshotFilename(date: date))
+            // Multiple snips can now finish in the same second.
+            var destination = url
+            var index = 2
+            while true {
+                do {
+                    try png.write(to: destination, options: .withoutOverwriting)
+                    return destination
+                } catch CocoaError.fileWriteFileExists {
+                    destination = dir.appendingPathComponent("\(url.deletingPathExtension().lastPathComponent) (\(index)).png")
+                    index += 1
+                }
+            }
         } catch {
             ShellLogger.log("SnippingTool auto-save failed: \(error.localizedDescription)")
             return nil
@@ -1167,8 +1187,7 @@ public final class SnippingToolController {
     private func installCaptureKeyMonitors() {
         removeCaptureKeyMonitors()
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 {
-                self?.cancelCapture()
+            if event.keyCode == 53, self?.consumeEscape() == true {
                 return nil
             }
             return event
@@ -1176,7 +1195,7 @@ public final class SnippingToolController {
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 {
                 Task { @MainActor [weak self] in
-                    self?.cancelCapture()
+                    _ = self?.consumeEscape()
                 }
             }
         }
@@ -1395,13 +1414,11 @@ public enum SnipImageRenderer {
 // MARK: - Recording Overlay Border & HUD Pill
 
 private struct SnipRecordingRegionBorderView: View {
-    let state: SnippingToolState
-
     var body: some View {
         RoundedRectangle(cornerRadius: 4, style: .continuous)
             .strokeBorder(
-                state.isRecordingActive ? Color.red.opacity(0.92) : Color.cyan.opacity(0.92),
-                style: StrokeStyle(lineWidth: 2.5, dash: state.isRecordingActive ? [] : [8, 5])
+                Color.cyan.opacity(0.92),
+                style: StrokeStyle(lineWidth: 2.5, dash: [8, 5])
             )
             .padding(1)
     }
@@ -1410,7 +1427,6 @@ private struct SnipRecordingRegionBorderView: View {
 private struct SnipRecordingHUDView: View {
     let state: SnippingToolState
     let onStart: () -> Void
-    let onStop: () -> Void
     let onToggleAudio: () -> Void
     let onToggleMic: () -> Void
     let onCancel: () -> Void
@@ -1426,48 +1442,21 @@ private struct SnipRecordingHUDView: View {
                         .allowsHitTesting(false)
                 )
 
-            if state.isRecordingActive {
-                HStack(spacing: 6) {
+            Button(action: onStart) {
+                HStack(spacing: 5) {
                     Circle()
-                        .fill(Color.red)
-                        .frame(width: 9, height: 9)
-                    Text(SnippingGeometry.formatRecordingDuration(state.recordingElapsed))
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white)
+                        .fill(Color.white)
+                        .frame(width: 8, height: 8)
+                    Text(state.isStartingRecording ? "Starting…" : "Start")
+                        .font(.system(size: 12, weight: .semibold))
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
-
-                Button(action: onStop) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 10.5))
-                        Text("Stop")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color(red: 0.85, green: 0.20, blue: 0.18)))
-                }
-                .buttonStyle(.plain)
-            } else {
-                Button(action: onStart) {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 8, height: 8)
-                        Text("Start")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color(red: 0.85, green: 0.20, blue: 0.18)))
-                }
-                .buttonStyle(.plain)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color(red: 0.85, green: 0.20, blue: 0.18)))
             }
+            .buttonStyle(.plain)
+            .disabled(state.isStartingRecording)
 
             Button(action: onToggleAudio) {
                 Image(systemName: state.captureSystemAudio ? "speaker.wave.2.fill" : "speaker.slash")
@@ -1477,7 +1466,7 @@ private struct SnipRecordingHUDView: View {
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(state.captureSystemAudio ? 0.14 : 0.06)))
             }
             .buttonStyle(.plain)
-            .disabled(state.isRecordingActive)
+            .disabled(state.isStartingRecording)
             .help(state.captureSystemAudio ? "System audio enabled" : "System audio muted")
 
             Button(action: onToggleMic) {
@@ -1488,7 +1477,7 @@ private struct SnipRecordingHUDView: View {
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(state.captureMicrophone ? 0.14 : 0.06)))
             }
             .buttonStyle(.plain)
-            .disabled(state.isRecordingActive)
+            .disabled(state.isStartingRecording)
             .help(state.captureMicrophone ? "Microphone enabled" : "Microphone muted")
 
             Button(action: onCancel) {
@@ -1499,11 +1488,11 @@ private struct SnipRecordingHUDView: View {
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
             }
             .buttonStyle(.plain)
-            .help(state.isRecordingActive ? "Discard recording" : "Cancel (Esc)")
+            .help("Cancel (Esc)")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .frame(width: 344, height: 48)
+        .frame(width: 242, height: 48)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(Color(red: 0.12, green: 0.12, blue: 0.14).opacity(0.96))

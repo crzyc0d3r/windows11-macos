@@ -94,8 +94,14 @@ public struct DetailsListView: View {
     private var stickyHeaderBar: some View {
         HStack(spacing: 0) {
             if store.settings.showCheckboxes {
-                Color.clear
-                    .frame(width: 28, height: 32)
+                let selected = store.activeTab.selectedURLs
+                let allSelected = !store.currentItems.isEmpty && store.currentItems.allSatisfy { selected.contains($0.url) }
+                FluentCheckbox(isChecked: allSelected) {
+                    onFocusCanvas()
+                    if allSelected { store.deselectAll() } else { store.selectAll() }
+                }
+                .frame(width: 28, height: 32)
+                .accessibilityLabel(allSelected ? "Select none" : "Select all")
             }
 
             ForEach(visibleColumns) { column in
@@ -247,7 +253,7 @@ public struct DetailsListView: View {
             HStack(spacing: 8) {
                 FluentIconView(
                     kind: .forItem(item),
-                    size: 20,
+                    size: 16,
                     isCut: isCut,
                     isSymlink: item.isSymlink
                 )

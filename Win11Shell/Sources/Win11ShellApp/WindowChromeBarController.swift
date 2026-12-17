@@ -7,20 +7,32 @@ import Win11ShellCore
 import Win11ShellUI
 
 private enum ChromeBarAppearance {
-    static let fillColor = Color(red: 0.115, green: 0.115, blue: 0.132)
-    static let inactiveFillColor = Color(red: 0.138, green: 0.138, blue: 0.155).opacity(0.95)
-    static let notchFillColor = Color.black
-    static let inactiveNotchFillColor = Color(red: 0.06, green: 0.06, blue: 0.07)
-    static let outerBorderColor = Color.white.opacity(0.15)
-    static let inactiveOuterBorderColor = Color.white.opacity(0.10)
-    static let bottomDividerColor = Color.white.opacity(0.10)
-    static let menuForeground = Color.white.opacity(0.90)
-    static let titleForeground = Color.white.opacity(0.76)
-    static let inactiveTitleForeground = Color.white.opacity(0.54)
-    static let captionForeground = Color.white.opacity(0.86)
-    static let inactiveCaptionForeground = Color.white.opacity(0.56)
-    static let hoverFill = Color.white.opacity(0.12)
-    static let closeHoverFill = Color(red: 0.77, green: 0.17, blue: 0.11)
+    case light, dark, notch
+
+    init(_ scheme: ColorScheme, notch: Bool = false) {
+        self = notch ? .notch : (scheme == .dark ? .dark : .light)
+    }
+
+    // Solid surfaces keep the separate rounded skirt seamless on either display.
+    func fill(active: Bool) -> Color {
+        switch self {
+        case .light: Color(white: active ? 0.91 : 0.95)
+        case .dark: Color(white: active ? 0.06 : 0.12)
+        case .notch: .black
+        }
+    }
+
+    private var ink: Color { self == .light ? .black : .white }
+    var foreground: Color { ink.opacity(self == .light ? 0.90 : 0.96) }
+    var titleForeground: NSColor { (self == .light ? NSColor.black : .white).withAlphaComponent(0.84) }
+    var inactiveForeground: Color { ink.opacity(0.63) }
+    var outerBorder: Color { ink.opacity(0.15) }
+    var divider: Color { ink.opacity(0.10) }
+    var hoverFill: Color { ink.opacity(self == .light ? 0.08 : 0.12) }
+    var closeHoverFill: Color {
+        self == .light ? Color(red: 0.77, green: 0.17, blue: 0.11) : Color(red: 0.91, green: 0.07, blue: 0.14)
+    }
+
     static let floatingTopCornerRadius: CGFloat = 8
     static let windowInnerCornerRadius: CGFloat = 16
     static let cornerSkirtHeight: CGFloat = 24
@@ -163,17 +175,37 @@ private final class ChromeBarHostingView<Content: View>: NSHostingView<Content> 
         NSCursor.arrow.set()
     }
 
-    private func updateResizeCursor(forWindowPoint windowPoint: NSPoint) {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // The outer handles take priority over the SwiftUI button tracking
+        // areas. The rest of each button stays clickable.
+        if resizeEdge(atViewPoint: convert(point, from: superview)) != nil { return self }
+        return super.hitTest(point)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard isResizeAllowed, !logicalBarInPanel.isEmpty else { return }
+        for (rect, edge) in WindowChromeGeometry.captionCursorRects(bar: logicalBarInPanel,
+                bounds: bounds, leftClipped: isLeftClipped, rightClipped: isRightClipped) {
+            let viewRect = isFlipped ? rect : CGRect(x: rect.minX, y: bounds.maxY - rect.maxY,
+                                                     width: rect.width, height: rect.height)
+            addCursorRect(viewRect, cursor: Self.cursor(for: edge))
+        }
+    }
+
+    func updateResizeCursor(forWindowPoint windowPoint: NSPoint) {
         let pt = convert(windowPoint, from: nil)
         if let edge = resizeEdge(atViewPoint: pt) {
             currentResizeEdge = edge
             Self.cursor(for: edge).set()
         } else {
             resetResizeCursor()
+            let y = isFlipped ? pt.y : bounds.maxY - pt.y
+            if bounds.contains(pt), y >= logicalBarInPanel.maxY { NSCursor.arrow.set() }
         }
     }
 
-    private func resizeEdge(atViewPoint pt: NSPoint) -> WindowChromeGeometry.WindowResizeEdge? {
+    fileprivate func resizeEdge(atViewPoint pt: NSPoint) -> WindowChromeGeometry.WindowResizeEdge? {
         guard isResizeAllowed, bounds.contains(pt) else { return nil }
         let topLeftPt = CGPoint(x: pt.x, y: isFlipped ? pt.y : (bounds.height - pt.y))
         let bar = logicalBarInPanel
@@ -279,7 +311,10 @@ private final class BackgroundChromeBarState {
 @MainActor
 public final class WindowChromeBarController: NSObject {
     public var onInteractionStateChanged: (@MainActor (Bool) -> Void)?
-    var guardedMouseLocation: ((CGPoint, Bool) -> CGPoint?)?
+    var guardedMouseLocation: ((CGPoint, Bool, Int64) -> CGPoint?)?
+    var onTitleDragEnded: ((CGPoint) -> Void)?
+    weak var snippingTool: SnippingToolController?
+    private var snipOwnsPress = false
 
     @MainActor
     private struct CachedWindowMeta {
@@ -289,6 +324,7 @@ public final class WindowChromeBarController: NSObject {
         var isFullScreen: Bool
         var title: String
         var trafficLightRelOffset: CGRect?
+        var replaceableTitleHeight: CGFloat = 0
         var element: AXUIElement?
         var capabilities = WindowChromeCapabilities(role: nil, subrole: nil)
         var windowSize: CGSize
@@ -346,6 +382,8 @@ public final class WindowChromeBarController: NSObject {
     private var cornerSkirtPanel: NonActivatingFloatingPanel?
     private var barHostingView: ChromeBarHostingView<WindowChromeBarView>?
     private var logicalBarFrameCocoa: CGRect = .zero
+    private var floatingPlacement: (anchor: FloatingCaptionPlacement, usable: CGRect)?
+    private var geometryRefreshQueued = false
     private var snapPanel: NonActivatingFloatingPanel?
     private var dragOutlinePanel: NonActivatingFloatingPanel?
     private var trafficLightMaskPanel: NonActivatingFloatingPanel?
@@ -353,9 +391,13 @@ public final class WindowChromeBarController: NSObject {
     private var backgroundMasks: [CGWindowID: BackgroundMaskEntry] = [:]
     private var backgroundBars: [CGWindowID: BackgroundBarEntry] = [:]
     private var cachedWindowMeta: [CGWindowID: CachedWindowMeta] = [:]
+    private var overlayLifecycle = WindowOverlayLifecycle()
+    private var lastBackgroundWindows: [OnScreenWindowSnapshot]?
     private weak var dragZoneNSView: NSView?
     private weak var leftNotchDragZoneNSView: NSView?
     private var isFinishingDragDrop = false
+    private var dropTint: TitlebarSamples?
+    private let settingsSidebar = SettingsSidebarTint()
     private var syncTimer: Timer?
     private var fastDragSyncTimer: Timer?
     private var axObserver: AXObserver?
@@ -370,8 +412,14 @@ public final class WindowChromeBarController: NSObject {
     private var isExternalMouseDragging = false
     private var isBlockingNativeTitlebarDrag = false
     private var dragTargetWindow: AXWindowInfo?
+    private var liveMove: LiveWindowMove?
+    private var dragPresentation: WindowDragPresentation?
+    private var dragCapture: (request: WindowDragCapture.Request, start: ContinuousClock.Instant,
+                              task: Task<WindowDragCapture?, Never>)?
+    private var waitingForCapture = false
+    private var latestDragPoint: CGPoint = .zero
+    private var dragReservedHeight: CGFloat = 0
     private var dragStartMouseAX: CGPoint = .zero
-    private var dragStartWindowFrameAX: CGRect = .zero
     private var dragWasMaximized = false
     private var dragDidCrossThreshold = false
     private var dragGeneration: UInt64 = 0
@@ -379,15 +427,8 @@ public final class WindowChromeBarController: NSObject {
     private var dragGrabOffsetAX: CGPoint = .zero
     private nonisolated static let syntheticEventTag: Int64 = 0x57313153
 
-    private struct NativeDragGuard {
-        let pid: pid_t
-        let windowID: CGWindowID
-        let element: AXUIElement?
-        let startOrigin: CGPoint
-    }
-
     private var lastNormalization: (pid: pid_t, windowID: CGWindowID, frame: CGRect)?
-    private var nativeDragGuard: NativeDragGuard?
+    private var nativeClickOnly = false
     private var mouseDragTap: CFMachPort?
     private var mouseDragRunLoopSource: CFRunLoopSource?
     private var snapDismissWork: DispatchWorkItem?
@@ -396,6 +437,9 @@ public final class WindowChromeBarController: NSObject {
         self.model = model
         self.snapManager = snapManager
         super.init()
+        snapManager.replacementHeight = { [weak self] id in
+            self?.cachedWindowMeta[id]?.replaceableTitleHeight ?? 0
+        }
         setupPanel()
         observeWorkspace()
         syncActiveWindow()
@@ -407,9 +451,15 @@ public final class WindowChromeBarController: NSObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let physicalLeftDown = CGEventSource.buttonState(.hidSystemState, button: .left)
+                if !physicalLeftDown && self.isExternalMouseDragging {
+                    self.stopFastDragSync()
+                }
                 if (self.isDraggingTargetWindow || self.activeWindowResize != nil)
                     && !self.isFinishingDragDrop && !physicalLeftDown {
                     self.cancelWindowDrag()
+                } else if !physicalLeftDown && self.snapManager.currentPreviewZone != nil {
+                    // A native window drag can lose its global mouse-up event.
+                    self.snapManager.cancelDragPreview()
                 }
                 self.syncActiveWindow()
             }
@@ -418,6 +468,11 @@ public final class WindowChromeBarController: NSObject {
 
     private func setInteractionActive(_ active: Bool) {
         guard isReportingInteraction != active else { return }
+        if active {
+            // The real window stays at its old coordinates under the drag
+            // image. A pending screen read could otherwise cache the desktop.
+            for meta in cachedWindowMeta.values { meta.samples.interruptCapture() }
+        }
         isReportingInteraction = active
         onInteractionStateChanged?(active)
     }
@@ -430,7 +485,7 @@ public final class WindowChromeBarController: NSObject {
             defer: false
         )
         bar.allowsNotchAreaPlacement = true
-        bar.appearance = NSAppearance(named: .darkAqua)
+        bar.animationBehavior = .none
         bar.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         bar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         // Fully transparent pixels let the underlying app claim the cursor.
@@ -454,12 +509,7 @@ public final class WindowChromeBarController: NSObject {
             onLeftDragZoneReady: { [weak self] view in
                 self?.leftNotchDragZoneNSView = view
             },
-            onDragDelta: { [weak self] dx, dy in
-                self?.dragCurrentWindow(deltaX: dx, deltaY: dy)
-            },
-            onDragEnded: { [weak self] in
-                self?.finishDraggingCurrentWindow()
-            },
+            onDragEvent: { [weak self] event in self?.handleAppKitDrag(event) },
             onDoubleClickTitle: { [weak self] in
                 self?.toggleMaximizeCurrentWindow()
             },
@@ -471,9 +521,9 @@ public final class WindowChromeBarController: NSObject {
             },
             onClose: { [weak self] in
                 guard let self, let win = self.currentWindow,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == win.pid,
-                      AccessibilityBridge.focusedWindow(for: win.pid)?.windowID == win.windowID else { return }
-                self.closeWindow(win, bundleID: self.currentBundleID)
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == win.pid else { return }
+                self.requestClose(pid: win.pid, windowID: win.windowID, bundleID: self.currentBundleID,
+                                  requireFocus: true)
             },
             onHoverMaximize: { [weak self] hovering, anchorRect in
                 self?.handleMaximizeHover(hovering: hovering, anchorRect: anchorRect)
@@ -494,7 +544,7 @@ public final class WindowChromeBarController: NSObject {
             defer: false
         )
         skirt.allowsNotchAreaPlacement = true
-        skirt.appearance = NSAppearance(named: .darkAqua)
+        skirt.animationBehavior = .none
         skirt.level = bar.level
         skirt.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         skirt.backgroundColor = .clear
@@ -515,7 +565,14 @@ public final class WindowChromeBarController: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reconcileOverlays(with: AccessibilityBridge.onScreenNormalWindows())
+            }
             Task { @MainActor [weak self] in
+                if let self, let win = self.dragTargetWindow,
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier != win.pid {
+                    self.cancelWindowDrag()
+                }
                 self?.attachAXObserverToFrontApp()
                 self?.syncActiveWindow()
             }
@@ -529,6 +586,11 @@ public final class WindowChromeBarController: NSObject {
             let pid = app?.processIdentifier ?? 0
             Task { @MainActor [weak self] in
                 guard let self, pid != 0 else { return }
+                if self.currentWindow?.pid == pid {
+                    self.cancelWindowDrag()
+                    self.stopFastDragSync()
+                    self.dismissActiveOverlays()
+                }
                 let staleMetaIDs = self.cachedWindowMeta.keys.filter { self.cachedWindowMeta[$0]?.pid == pid }
                 for wid in staleMetaIDs {
                     self.cachedWindowMeta.removeValue(forKey: wid)
@@ -563,9 +625,26 @@ public final class WindowChromeBarController: NSObject {
         let err = AXObserverCreate(pid, { _, _, notification, refcon in
             guard let refcon else { return }
             let ctrl = Unmanaged<WindowChromeBarController>.fromOpaque(refcon).takeUnretainedValue()
+            if notification as String == kAXWindowMovedNotification ||
+                notification as String == kAXWindowResizedNotification {
+                // This observer is installed on the main run loop. Keep at most
+                // one pending geometry read, even if the app floods us with AX.
+                MainActor.assumeIsolated { ctrl.scheduleGeometryRefresh() }
+                return
+            }
             let refreshControls = [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
                                    kAXSheetCreatedNotification, kAXWindowCreatedNotification].contains(notification as String)
+            let sheet = notification as String == kAXSheetCreatedNotification
+            let destroyed = notification as String == kAXUIElementDestroyedNotification
             Task { @MainActor in
+                if destroyed { ctrl.syncOverlayPositionsFromWindowServer() }
+                if refreshControls, let source = ctrl.currentWindow,
+                   ctrl.isDraggingTargetWindow || ctrl.isFinishingDragDrop {
+                    let focused = AccessibilityBridge.focusedWindow(for: source.pid, fallbackToFirstVisible: false)
+                    if sheet || (focused.map { !CFEqual($0.element, source.element) } ?? false) {
+                        ctrl.cancelWindowDrag()
+                    }
+                }
                 if refreshControls, let wid = ctrl.currentWindow?.windowID {
                     ctrl.cachedWindowMeta[wid]?.checkedAt = 0
                 }
@@ -580,6 +659,7 @@ public final class WindowChromeBarController: NSObject {
             kAXFocusedWindowChangedNotification,
             kAXMainWindowChangedNotification,
             kAXWindowCreatedNotification,
+            kAXUIElementDestroyedNotification,
             kAXSheetCreatedNotification,
             kAXWindowMovedNotification,
             kAXWindowResizedNotification,
@@ -593,8 +673,48 @@ public final class WindowChromeBarController: NSObject {
         axObserver = observer
     }
 
+    private func scheduleGeometryRefresh() {
+        guard !geometryRefreshQueued, activeWindowResize == nil else { return }
+        geometryRefreshQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.geometryRefreshQueued = false
+            if self.liveMove != nil {
+                // A delayed app can publish its new frame after the AX write
+                // returns. Follow that notification without waiting for a tick.
+                self.syncOverlayPositionsFromWindowServer()
+                return
+            }
+            guard !self.isDraggingTargetWindow, !self.isFinishingDragDrop, self.activeWindowResize == nil else { return }
+            if self.currentWindow != nil && CGEventSource.buttonState(.hidSystemState, button: .left) {
+                // AX can notify before the new frame reaches Window Server.
+                // A no-change read during a press needs no menu/metadata scan.
+                self.syncOverlayPositionsFromWindowServer()
+            } else {
+                self.syncActiveWindow()
+            }
+        }
+    }
+
     public func syncActiveWindow() {
+        dismissInactiveOwner()
         if isDraggingTargetWindow || isFinishingDragDrop || activeWindowResize != nil {
+            return
+        }
+        // A native move can generate hundreds of AX notifications per second.
+        // Keep only geometry live until release rather than enumerating menus
+        // and other applications on every such notification.
+        if isExternalMouseDragging, currentWindow != nil {
+            syncOverlayPositionsFromWindowServer()
+            return
+        }
+        // Electron apps can move from custom title regions, including those
+        // without an AX button row. Follow actual motion without claiming
+        // the app's click or treating text and tab drags as snap gestures.
+        if let win = currentWindow, CGEventSource.buttonState(.hidSystemState, button: .left),
+           let live = overlayFrame(for: win), live != win.axFrame {
+            startExternalFollow()
+            followWindow(win, bounds: live)
             return
         }
 
@@ -604,6 +724,7 @@ public final class WindowChromeBarController: NSObject {
               bundleID != "com.apple.finder",
               model.config.usesExternalBar(for: bundleID),
               let win = AccessibilityBridge.focusedWindow(for: front.processIdentifier),
+              !overlayLifecycle.isDismissing(win.windowID, pid: win.pid),
               !win.isMinimized,
               !win.isFullScreen,
               let screen = AccessibilityBridge.screenContaining(axFrame: win.axFrame)
@@ -613,6 +734,12 @@ public final class WindowChromeBarController: NSObject {
         }
 
         let primaryH = AccessibilityBridge.primaryScreenHeight()
+        let focusChanged = currentWindow?.windowID != win.windowID || currentWindow?.pid != win.pid
+        if focusChanged, currentWindow != nil { dismissActiveOverlays() }
+        let meta = windowMeta(
+            for: win, isFileExplorer: bundleID == model.config.fileExplorerBundleID, forceRefresh: focusChanged
+        )
+        let reservation = snapManager.reservedHeight(for: win.windowID, bundleID: bundleID)
         var effectiveWin = win
         var effectiveScreen = screen
         if !isDraggingTargetWindow
@@ -623,11 +750,12 @@ public final class WindowChromeBarController: NSObject {
             if WindowChromeGeometry.shouldAutoNormalizeFocusedWindow(
                 axFrame: win.axFrame,
                 screenFrameCocoa: screen.frame,
-                visibleFrameCocoa: screen.visibleFrame,
+                visibleFrameCocoa: screen.shellWorkFrame,
                 primaryScreenHeight: primaryH,
-                barHeight: CGFloat(model.config.windowBarHeight),
+                barHeight: reservation,
                 taskbarHeight: CGFloat(model.config.taskbarHeight),
-                safeAreaTopInset: screen.safeAreaInsets.top
+                safeAreaTopInset: 0,
+                maximizedCaptionHeight: snapManager.maximizedCaptionHeight(on: screen, bundleID: bundleID)
             ) {
                 let attempted = lastNormalization?.pid == win.pid && lastNormalization?.windowID == win.windowID
                     && lastNormalization?.frame == win.axFrame
@@ -635,11 +763,12 @@ public final class WindowChromeBarController: NSObject {
                    let normalized = WindowChromeGeometry.normalizedAXFrame(
                     forAXWindowFrame: win.axFrame,
                     screenFrameCocoa: screen.frame,
-                    visibleFrameCocoa: screen.visibleFrame,
+                    visibleFrameCocoa: screen.shellWorkFrame,
                     primaryScreenHeight: primaryH,
-                    barHeight: CGFloat(model.config.windowBarHeight),
+                    barHeight: reservation,
                     taskbarHeight: CGFloat(model.config.taskbarHeight),
-                    safeAreaTopInset: screen.safeAreaInsets.top
+                    safeAreaTopInset: 0,
+                    maximizedCaptionHeight: snapManager.maximizedCaptionHeight(on: screen, bundleID: bundleID)
                    ) {
                     lastNormalization = (win.pid, win.windowID, win.axFrame)
                     AccessibilityBridge.applyWindowChange(win, to: normalized)
@@ -668,21 +797,39 @@ public final class WindowChromeBarController: NSObject {
             }
         }
 
+        // AX may return the old focused window after a close or return its
+        // pre-drag position. Recheck after potentially blocking AX calls.
+        guard let visibleFrame = overlayFrame(for: effectiveWin) else {
+            hideBar()
+            return
+        }
+        effectiveWin = effectiveWin.withFrame(visibleFrame)
+        effectiveScreen = AccessibilityBridge.screenContaining(axFrame: visibleFrame) ?? effectiveScreen
         guard let layout = WindowChromeGeometry.dockedBarLayout(
             forAXWindowFrame: effectiveWin.axFrame,
             primaryScreenHeight: primaryH,
             screenFrameCocoa: effectiveScreen.frame,
-            visibleFrameCocoa: effectiveScreen.visibleFrame,
-            safeAreaTopInset: effectiveScreen.safeAreaInsets.top,
+            visibleFrameCocoa: effectiveScreen.shellWorkFrame,
+            safeAreaTopInset: 0,
             auxiliaryTopLeftWidth: effectiveScreen.auxiliaryTopLeftArea?.width ?? 0,
             auxiliaryTopRightWidth: effectiveScreen.auxiliaryTopRightArea?.width ?? 0,
             barHeight: CGFloat(model.config.windowBarHeight),
-            taskbarHeight: CGFloat(model.config.taskbarHeight)
+            taskbarHeight: CGFloat(model.config.taskbarHeight),
+            replacingTitleHeight: meta.replaceableTitleHeight,
+            maximizedCaptionHeight: snapManager.maximizedCaptionHeight(on: effectiveScreen, bundleID: bundleID)
         ) else {
             hideBar()
             return
         }
         let barRect = layout.frameCocoa
+        let barAXRect = WindowChromeGeometry.cocoaRectToAX(barRect, primaryScreenHeight: primaryH)
+        let snapshots = overlayWindows(AccessibilityBridge.onScreenNormalWindows())
+        guard overlayLifecycle.canUseActiveBar(
+            id: effectiveWin.windowID, pid: effectiveWin.pid, caption: barAXRect, snapshots: snapshots
+        ) else {
+            hideBar()
+            return
+        }
         let windowCocoa = WindowChromeGeometry.axRectToCocoa(effectiveWin.axFrame, primaryScreenHeight: primaryH)
         let isMaximized = snapManager.isWindowMaximized(effectiveWin, on: effectiveScreen)
         let (_, rawSkirt) = WindowChromeGeometry.renderedBarPanelFrame(
@@ -695,12 +842,6 @@ public final class WindowChromeBarController: NSObject {
         let rightClipped = windowCocoa.maxX > barRect.maxX + 1.0
         logicalBarFrameCocoa = barRect
 
-        let focusChanged = currentWindow?.windowID != effectiveWin.windowID || currentWindow?.pid != effectiveWin.pid
-        let meta = windowMeta(
-            for: effectiveWin,
-            isFileExplorer: bundleID == model.config.fileExplorerBundleID,
-            forceRefresh: focusChanged
-        )
         let contextChanged = focusChanged || state.capabilities != meta.capabilities
         if contextChanged {
             snapDismissWork?.cancel()
@@ -724,15 +865,7 @@ public final class WindowChromeBarController: NSObject {
         state.notchWidth = layout.notchWidth
         state.rightNotchWidth = layout.rightNotchWidth
 
-        // The app's menu can change between documents and dialogs in the same process.
-        let now = ProcessInfo.processInfo.systemUptime
-        if !meta.capabilities.showsAppMenus {
-            if !state.menuItems.isEmpty { state.menuItems = [] }
-        } else if contextChanged || now - lastMenuRefresh >= 1 {
-            lastMenuRefresh = now
-            state.menuItems = AccessibilityBridge.readAppMenuBar(pid: effectiveWin.pid).filter(\.isEnabled)
-        }
-
+        removeBackgroundOverlays(for: effectiveWin.windowID)
         syncActivePanel(on: effectiveScreen)
 
         syncCornerSkirtPanel(
@@ -742,18 +875,27 @@ public final class WindowChromeBarController: NSObject {
             rightClipped: rightClipped
         )
 
-        let barAXRect = WindowChromeGeometry.cocoaRectToAX(barRect, primaryScreenHeight: primaryH)
         syncTrafficLightMask(
             for: effectiveWin,
             meta: meta,
             primaryScreenHeight: primaryH,
             barAXRect: barAXRect
         )
+        rememberFloatingPlacement(window: windowCocoa, on: effectiveScreen)
         syncBackgroundOverlays(
             frontWindowID: effectiveWin.windowID,
             frontBarAXRect: barAXRect,
-            primaryScreenHeight: primaryH
+            primaryScreenHeight: primaryH,
+            snapshots: snapshots
         )
+        // Place all pieces before fetching a possibly slow application menu.
+        let now = ProcessInfo.processInfo.systemUptime
+        if !meta.capabilities.showsAppMenus {
+            if !state.menuItems.isEmpty { state.menuItems = [] }
+        } else if contextChanged || now - lastMenuRefresh >= 1 {
+            lastMenuRefresh = now
+            state.menuItems = AccessibilityBridge.readAppMenuBar(pid: effectiveWin.pid).filter(\.isEnabled)
+        }
     }
 
     private var canResizeCurrentWindow: Bool {
@@ -762,6 +904,10 @@ public final class WindowChromeBarController: NSObject {
 
     private func syncActivePanel(on screen: NSScreen) {
         guard let panel else { return }
+        let wasResizable = barHostingView?.isResizeAllowed
+        let oldBar = barHostingView?.logicalBarInPanel
+        let oldLeft = barHostingView?.isLeftClipped
+        let oldRight = barHostingView?.isRightClipped
         barHostingView?.isResizeAllowed = mouseDragTap != nil && canResizeCurrentWindow
         barHostingView?.isLeftClipped = state.isLeftEdgeClipped
         barHostingView?.isRightClipped = state.isRightEdgeClipped
@@ -778,6 +924,10 @@ public final class WindowChromeBarController: NSObject {
         state.trackingOffset = CGPoint(x: bar.minX - panelFrame.minX, y: panelFrame.maxY - bar.maxY)
         barHostingView?.logicalBarInPanel = CGRect(origin: state.trackingOffset, size: bar.size)
         setPanelFrameFast(panel, to: panelFrame)
+        if let host = barHostingView, wasResizable != host.isResizeAllowed || oldBar != host.logicalBarInPanel ||
+            oldLeft != host.isLeftClipped || oldRight != host.isRightClipped {
+            panel.invalidateCursorRects(for: host)
+        }
         if !panel.isVisible {
             panel.displayIfNeeded()
             panel.orderFrontRegardless()
@@ -814,8 +964,11 @@ public final class WindowChromeBarController: NSObject {
         }
     }
 
-    private func hideBar() {
+    private func dismissActiveOverlays() {
+        floatingPlacement = nil
+        clearDragCapture()
         currentWindow = nil
+        lastBackgroundWindows = nil
         snapDismissWork?.cancel()
         logicalBarFrameCocoa = .zero
         panel?.orderOut(nil)
@@ -824,6 +977,24 @@ public final class WindowChromeBarController: NSObject {
         dragOutlinePanel?.orderOut(nil)
         barHostingView?.resetResizeCursor()
         trafficLightMaskPanel?.orderOut(nil)
+    }
+
+    private func dismissInactiveOwner() {
+        guard let win = currentWindow, NSWorkspace.shared.frontmostApplication?.processIdentifier != win.pid else { return }
+        stopFastDragSync()
+        if dragTargetWindow?.pid == win.pid || activeWindowResize?.window.pid == win.pid || isFinishingDragDrop {
+            cancelWindowDrag()
+        }
+        dismissActiveOverlays()
+    }
+
+    private func removeBackgroundOverlays(for id: CGWindowID) {
+        backgroundBars.removeValue(forKey: id)?.panel.orderOut(nil)
+        backgroundMasks.removeValue(forKey: id)?.panel.orderOut(nil)
+    }
+
+    private func hideBar() {
+        dismissActiveOverlays()
         if !model.config.showWindowChromeBar {
             hideAllBackgroundOverlays()
         } else {
@@ -868,6 +1039,42 @@ public final class WindowChromeBarController: NSObject {
         }
     }
 
+    /// Only queried for a proposed edge correction. A menu underneath a
+    /// visible caption must not pull the pointer off the caption's controls.
+    func isMaximizedCaption(atAXPoint point: CGPoint) -> Bool {
+        let status = NSWindow.Level.statusBar.rawValue
+        if state.isMaximized, let panel, panel.isVisible, panel.isOnActiveSpace,
+           panel.level.rawValue > status, !panel.ignoresMouseEvents {
+            let primaryHeight = AccessibilityBridge.primaryScreenHeight()
+            let bar = WindowChromeGeometry.cocoaRectToAX(logicalBarFrameCocoa, primaryScreenHeight: primaryHeight)
+            if bar.contains(point) {
+                // The exact upper edge is excluded in Cocoa coordinates.
+                let hit = CGPoint(x: point.x, y: min(primaryHeight - point.y, logicalBarFrameCocoa.maxY - 0.5))
+                return NSWindow.windowNumber(at: hit, belowWindowWithWindowNumber: 0) == panel.windowNumber
+            }
+        }
+
+        // Inactive captions are click-through panels. The event tap routes
+        // their unoccluded controls, so AppKit's mouse hit test skips them.
+        guard let entry = backgroundBars.values.first(where: { entry in
+            guard entry.barState.isMaximized, entry.axBarRect.contains(point),
+                  entry.panel.isVisible, entry.panel.isOnActiveSpace, entry.panel.level.rawValue > status else { return false }
+            let local = CGPoint(x: point.x - entry.axBarRect.minX, y: point.y - entry.axBarRect.minY)
+            return !entry.hostingView.isTopLeftPointOccluded(local)
+        }), entry.panel.windowNumber > 0,
+        let above = CGWindowListCopyWindowInfo(
+            [.optionOnScreenAboveWindow, .excludeDesktopElements], CGWindowID(entry.panel.windowNumber)
+        ) as? [[String: Any]] else { return false }
+        return !above.contains { row in
+            guard let layer = row[kCGWindowLayer as String] as? Int,
+                  layer < Int(CGWindowLevelForKey(.cursorWindow)),
+                  let alpha = row[kCGWindowAlpha as String] as? Double, alpha > 0.05,
+                  let bounds = row[kCGWindowBounds as String] as? [String: Any],
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return false }
+            return frame.contains(point)
+        }
+    }
+
     private func barLevel(for barRect: CGRect, on screen: NSScreen, active: Bool) -> NSWindow.Level {
         // A bar partly intersecting the top cover must also sit above it. The
         // active bar stays above any overlapping raised background title bar.
@@ -893,13 +1100,49 @@ public final class WindowChromeBarController: NSObject {
         }
     }
 
+    private func rememberFloatingPlacement(window: CGRect, on screen: NSScreen) {
+        floatingPlacement = nil
+        guard let panel, panel.isVisible, !state.isMaximized, !state.isNotchDocked,
+              !state.isLeftEdgeClipped, !state.isRightEdgeClipped else { return }
+        let bar = logicalBarFrameCocoa
+        // Leave the edge and menu-cover bands to the complete layout pass.
+        let margin = WindowChromeGeometry.topResizeOutset
+        let top = screen.shellWorkFrame.maxY
+            - bar.height - ChromeBarAppearance.cornerSkirtHeight
+        let bottom = screen.frame.minY + CGFloat(model.config.taskbarHeight)
+        guard top > bottom else { return }
+        let usable = CGRect(x: screen.frame.minX + margin, y: bottom,
+                            width: screen.frame.width - 2 * margin, height: top - bottom)
+        guard usable.contains(bar) else { return }
+        let anchor = FloatingCaptionPlacement(
+            window: window, bar: bar, panel: panel.frame,
+            skirt: cornerSkirtPanel.flatMap { $0.isVisible ? $0.frame : nil },
+            mask: trafficLightMaskPanel.flatMap { $0.isVisible ? $0.frame : nil }
+        )
+        floatingPlacement = (anchor, usable)
+    }
+
     @discardableResult
     private func applyOverlayFramesFast(
         forLiveBounds liveBounds: CGRect,
         windowID: CGWindowID,
-        primaryScreenHeight: CGFloat,
-        includeBackgroundMasks: Bool
+        primaryScreenHeight: CGFloat
     ) -> CGRect? {
+        let windowCocoa = WindowChromeGeometry.axRectToCocoa(liveBounds, primaryScreenHeight: primaryScreenHeight)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        // A translation needs no SwiftUI layout, AX measurement or screen
+        // search. Move the cover, caption and corner fill from one sample.
+        if let placement = floatingPlacement,
+           let next = placement.anchor.translated(to: windowCocoa, inside: placement.usable) {
+            logicalBarFrameCocoa = next.bar
+            if let mask = next.mask { trafficLightMaskPanel?.setFrameOrigin(mask.origin) }
+            panel?.setFrameOrigin(next.panel.origin)
+            if let skirt = next.skirt { cornerSkirtPanel?.setFrameOrigin(skirt.origin) }
+            return WindowChromeGeometry.cocoaRectToAX(next.bar, primaryScreenHeight: primaryScreenHeight)
+        }
+        floatingPlacement = nil
         guard let screen = AccessibilityBridge.screenContaining(axFrame: liveBounds)
             ?? NSScreen.main
             ?? NSScreen.screens.first,
@@ -907,19 +1150,20 @@ public final class WindowChromeBarController: NSObject {
                 forAXWindowFrame: liveBounds,
                 primaryScreenHeight: primaryScreenHeight,
                 screenFrameCocoa: screen.frame,
-                visibleFrameCocoa: screen.visibleFrame,
-                safeAreaTopInset: screen.safeAreaInsets.top,
+                visibleFrameCocoa: screen.shellWorkFrame,
+                safeAreaTopInset: 0,
                 auxiliaryTopLeftWidth: screen.auxiliaryTopLeftArea?.width ?? 0,
                 auxiliaryTopRightWidth: screen.auxiliaryTopRightArea?.width ?? 0,
                 barHeight: CGFloat(model.config.windowBarHeight),
-                taskbarHeight: CGFloat(model.config.taskbarHeight)
+                taskbarHeight: CGFloat(model.config.taskbarHeight),
+                replacingTitleHeight: cachedWindowMeta[windowID]?.replaceableTitleHeight ?? 0,
+                maximizedCaptionHeight: snapManager.maximizedCaptionHeight(on: screen, bundleID: currentBundleID)
             )
         else {
             return nil
         }
 
         let barRect = layout.frameCocoa
-        let windowCocoa = WindowChromeGeometry.axRectToCocoa(liveBounds, primaryScreenHeight: primaryScreenHeight)
         let isMaximized = currentWindow.map {
             let temp = AXWindowInfo(
                 pid: $0.pid,
@@ -953,6 +1197,14 @@ public final class WindowChromeBarController: NSObject {
         state.notchWidth = layout.notchWidth
         state.rightNotchWidth = layout.rightNotchWidth
 
+        // Snap can expose the destination outside the moving preview. Put
+        // the cover in place before the full-width caption's SwiftUI layout.
+        let barAXRect = WindowChromeGeometry.cocoaRectToAX(barRect, primaryScreenHeight: primaryScreenHeight)
+        if let win = currentWindow, let meta = cachedWindowMeta[windowID], meta.pid == win.pid {
+            syncTrafficLightMask(for: win.withFrame(liveBounds), meta: meta,
+                                 primaryScreenHeight: primaryScreenHeight, barAXRect: barAXRect)
+        }
+
         syncActivePanel(on: screen)
 
         syncCornerSkirtPanel(
@@ -962,47 +1214,23 @@ public final class WindowChromeBarController: NSObject {
             rightClipped: rightClipped
         )
 
-        let barAXRect = WindowChromeGeometry.cocoaRectToAX(barRect, primaryScreenHeight: primaryScreenHeight)
-        if let rel = cachedWindowMeta[windowID]?.trafficLightRelOffset,
-           let maskPanel = trafficLightMaskPanel {
-            let axMask = CGRect(
-                x: liveBounds.minX + rel.minX,
-                y: liveBounds.minY + rel.minY,
-                width: rel.width,
-                height: rel.height
-            )
-            if barAXRect.contains(axMask) {
-                maskPanel.orderOut(nil)
-            } else {
-                let cocoaMask = WindowChromeGeometry.axRectToCocoa(axMask, primaryScreenHeight: primaryScreenHeight)
-                setPanelFrameFast(maskPanel, to: cocoaMask)
-                if !maskPanel.isVisible {
-                    maskPanel.displayIfNeeded()
-                    maskPanel.orderFrontRegardless()
-                }
-            }
-        }
-
-        if includeBackgroundMasks {
-            syncBackgroundOverlays(
-                frontWindowID: windowID,
-                frontBarAXRect: barAXRect,
-                primaryScreenHeight: primaryScreenHeight
-            )
-        }
+        rememberFloatingPlacement(window: windowCocoa, on: screen)
         return barAXRect
     }
 
     private func updateMaskVisibility(
-        _ entry: BackgroundMaskEntry, frontRects: [CGRect], beforeDisplay: (() -> Void)? = nil
+        _ entry: BackgroundMaskEntry, frontRects: [CGRect], prepare: ((_ hidden: Bool) -> Void)? = nil
     ) {
         let occluders = entry.baseOccludingRectsAX + frontRects
         if WindowChromeGeometry.isFullyOccluded(entry.axRect, occludedBy: occluders) {
+            // Prime the fill even if a later in-memory occlusion pass is
+            // the first one to show this panel. Never sample through a window.
+            prepare?(true)
             if entry.panel.isVisible { entry.panel.orderOut(nil) }
             return
         }
         entry.view.occludedLocalRects = WindowChromeGeometry.occludedLocalRects(in: entry.axRect, occludedBy: occluders)
-        beforeDisplay?()
+        prepare?(false)
         if !entry.panel.isVisible {
             entry.panel.displayIfNeeded()
             entry.panel.orderFrontRegardless()
@@ -1021,14 +1249,21 @@ public final class WindowChromeBarController: NSObject {
         return rects
     }
 
-    private func updateBackgroundMaskOcclusionInMemory(draggedWindowAXFrame: CGRect, draggedBarAXRect: CGRect) {
+    private func updateBackgroundMaskOcclusionInMemory(
+        previous: CGRect, draggedWindowAXFrame: CGRect, draggedBarAXRect: CGRect?
+    ) {
         let dynamicOccluders = foregroundOccluders(window: draggedWindowAXFrame, bar: draggedBarAXRect)
-        for entry in backgroundMasks.values {
+        let next = draggedWindowAXFrame.union(draggedBarAXRect ?? .null)
+        // Both positions matter. Windows just uncovered need their masks
+        // restored even when the cursor has already crossed the whole bar.
+        func affected(_ rect: CGRect) -> Bool { rect.intersects(previous) || rect.intersects(next) }
+        for entry in backgroundMasks.values where affected(entry.axRect) {
             updateMaskVisibility(entry, frontRects: dynamicOccluders)
         }
-        for (wid, entry) in backgroundBars {
+        for entry in backgroundBars.values where affected(entry.axPanelRect) || affected(entry.axWindowFrame) {
             let combinedOccluders = entry.baseOccludingRectsAX + dynamicOccluders
-            if WindowChromeGeometry.isFullyOccluded(entry.axPanelRect, occludedBy: combinedOccluders) {
+            if WindowChromeGeometry.isFullyOccluded(entry.axWindowFrame, occludedBy: combinedOccluders)
+                || WindowChromeGeometry.isFullyOccluded(entry.axPanelRect, occludedBy: combinedOccluders) {
                 if entry.panel.isVisible {
                     entry.panel.orderOut(nil)
                 }
@@ -1043,37 +1278,116 @@ public final class WindowChromeBarController: NSObject {
                     entry.panel.orderFrontRegardless()
                 }
             }
-            _ = wid
         }
     }
 
-    private func syncOverlayPositionsFromWindowServer() {
-        guard !isDraggingTargetWindow,
-              activeWindowResize == nil,
-              let win = currentWindow,
-              let liveBounds = AccessibilityBridge.liveWindowBounds(windowID: win.windowID)
-        else {
+    private func overlayFrame(for win: AXWindowInfo) -> CGRect? {
+        overlayLifecycle.frame(
+            id: win.windowID, pid: win.pid, frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            visibleFrame: AccessibilityBridge.liveWindowBounds(windowID: win.windowID, visibleOwner: win.pid)
+        )
+    }
+
+    private func overlayWindows(_ snapshots: [OnScreenWindowSnapshot]) -> [OnScreenWindowSnapshot] {
+        let ownPID = getpid()
+        return snapshots.filter {
+            $0.pid != ownPID || NSApp.window(withWindowNumber: Int($0.windowID))?.ignoresMouseEvents == false
+        }
+    }
+
+    /// Reuse the taskbar's window list to retire orphaned chrome even when
+    /// an app does not send AX destroy notifications (or its AX server stalls).
+    func reconcileOverlays(with windows: [OnScreenWindowSnapshot]) {
+        dismissInactiveOwner()
+        if dragPresentation != nil, let win = currentWindow {
+            // The source stays in place during the gesture. A disappearing
+            // source must never leave a captured document over another app.
+            if !windows.contains(where: { $0.windowID == win.windowID && $0.pid == win.pid }) {
+                cancelWindowDrag()
+                dismissActiveOverlays()
+            }
             return
         }
-
+        let snapshots = overlayWindows(windows)
         let primaryH = AccessibilityBridge.primaryScreenHeight()
-        if let barAXRect = applyOverlayFramesFast(
+        if let win = currentWindow, win.windowID != 0 {
+            let visible = snapshots.first { $0.windowID == win.windowID && $0.pid == win.pid }
+            if visible == nil || (visible?.axBounds != win.axFrame && fastDragSyncTimer == nil) {
+                syncOverlayPositionsFromWindowServer()
+            }
+            if currentWindow != nil, !isDraggingTargetWindow, activeWindowResize == nil,
+               !overlayLifecycle.canUseActiveBar(
+                id: win.windowID, pid: win.pid,
+                caption: WindowChromeGeometry.cocoaRectToAX(logicalBarFrameCocoa, primaryScreenHeight: primaryH),
+                snapshots: snapshots
+               ) {
+                dismissActiveOverlays()
+            }
+        }
+        // Reposition inactive bars and covers from the same ordered snapshot.
+        // A caption move alone is already handled by the fast path.
+        let frontID = currentWindow?.windowID
+        guard snapshots.filter({ $0.windowID != frontID }) != lastBackgroundWindows else { return }
+        syncBackgroundOverlays(
+            frontWindowID: frontID,
+            frontBarAXRect: frontID == nil ? nil :
+                WindowChromeGeometry.cocoaRectToAX(logicalBarFrameCocoa, primaryScreenHeight: primaryH),
+            primaryScreenHeight: primaryH, snapshots: snapshots, cacheOnly: true
+        )
+    }
+
+    private func syncOverlayPositionsFromWindowServer() {
+        guard let win = currentWindow else { return }
+        guard let liveBounds = overlayFrame(for: win) else {
+            if dragTargetWindow?.windowID == win.windowID || activeWindowResize?.window.windowID == win.windowID {
+                cancelWindowDrag()
+            }
+            stopFastDragSync()
+            dismissActiveOverlays()
+            return
+        }
+        guard activeWindowResize == nil else { return }
+        if let liveMove, !isFinishingDragDrop {
+            liveMove.observe(liveBounds)
+            return
+        }
+        guard liveBounds != win.axFrame else { return }
+        if !isDraggingTargetWindow, !isFinishingDragDrop, !isExternalMouseDragging,
+           CGEventSource.buttonState(.hidSystemState, button: .left) {
+            startExternalFollow()
+        }
+        followWindow(win, bounds: liveBounds)
+    }
+
+    private func followWindow(_ win: AXWindowInfo, bounds liveBounds: CGRect) {
+        let primaryH = AccessibilityBridge.primaryScreenHeight()
+        let oldBar = WindowChromeGeometry.cocoaRectToAX(logicalBarFrameCocoa, primaryScreenHeight: primaryH)
+        let barAXRect = applyOverlayFramesFast(
             forLiveBounds: liveBounds,
             windowID: win.windowID,
-            primaryScreenHeight: primaryH,
-            includeBackgroundMasks: false
-        ) {
-            updateBackgroundMaskOcclusionInMemory(
-                draggedWindowAXFrame: liveBounds,
-                draggedBarAXRect: barAXRect
-            )
+            primaryScreenHeight: primaryH
+        )
+        if barAXRect == nil {
+            // A temporarily clipped window is still alive. Retain its owner
+            // so a drag back onto a display can repaint before mouse-up.
+            logicalBarFrameCocoa = .zero
+            panel?.orderOut(nil)
+            cornerSkirtPanel?.orderOut(nil)
+            trafficLightMaskPanel?.orderOut(nil)
         }
+        currentWindow = win.withFrame(liveBounds)
+        updateBackgroundMaskOcclusionInMemory(
+            previous: oldBar.isEmpty ? win.axFrame : win.axFrame.union(oldBar),
+            draggedWindowAXFrame: liveBounds, draggedBarAXRect: barAXRect
+        )
     }
 
     private func syncBackgroundOverlays(
         frontWindowID: CGWindowID?,
         frontBarAXRect: CGRect?,
-        primaryScreenHeight: CGFloat
+        primaryScreenHeight: CGFloat,
+        snapshots input: [OnScreenWindowSnapshot]? = nil,
+        cacheOnly: Bool = false
     ) {
         guard model.config.showWindowChromeBar,
               AccessibilityBridge.hasAccessibilityPermission(prompt: false)
@@ -1083,7 +1397,8 @@ public final class WindowChromeBarController: NSObject {
         }
 
         let selfPID = ProcessInfo.processInfo.processIdentifier
-        let snapshots = AccessibilityBridge.onScreenNormalWindows()
+        let snapshots = input ?? overlayWindows(AccessibilityBridge.onScreenNormalWindows())
+        lastBackgroundWindows = snapshots.filter { $0.windowID != frontWindowID }
         var activeMaskIDs: Set<CGWindowID> = []
         var activeBarIDs: Set<CGWindowID> = []
         var occludingRectsAX: [CGRect] = []
@@ -1097,9 +1412,14 @@ public final class WindowChromeBarController: NSObject {
 
         for (snapIndex, snap) in snapshots.enumerated() {
             if snap.pid == selfPID {
+                occludingRectsAX.append(snap.axBounds)
                 continue
             }
             if let frontWindowID, snap.windowID == frontWindowID { continue }
+            if overlayLifecycle.isDismissing(snap.windowID, pid: snap.pid) {
+                occludingRectsAX.append(snap.axBounds)
+                continue
+            }
 
             let app: NSRunningApplication?
             if let cachedApp = appByPID[snap.pid] {
@@ -1125,18 +1445,15 @@ public final class WindowChromeBarController: NSObject {
             }
 
             let isFileExplorer = (bundleID == model.config.fileExplorerBundleID)
-            let meta = resolveBackgroundWindowMeta(
+            let meta = cacheOnly ? cachedWindowMeta[snap.windowID] : resolveBackgroundWindowMeta(
                 for: snap,
                 allSnapshots: snapshots,
                 isFileExplorer: isFileExplorer,
                 resolvedPIDsThisPass: &resolvedPIDsThisPass
             )
 
-            guard let meta, meta.isStandard, !meta.isFullScreen else {
-                backgroundMasks[snap.windowID]?.panel.orderOut(nil)
-                backgroundMasks.removeValue(forKey: snap.windowID)
-                backgroundBars[snap.windowID]?.panel.orderOut(nil)
-                backgroundBars.removeValue(forKey: snap.windowID)
+            guard let meta, meta.pid == snap.pid, meta.isStandard, !meta.isFullScreen else {
+                removeBackgroundOverlays(for: snap.windowID)
                 occludingRectsAX.append(snap.axBounds)
                 continue
             }
@@ -1147,12 +1464,14 @@ public final class WindowChromeBarController: NSObject {
                 forAXWindowFrame: snap.axBounds,
                 primaryScreenHeight: primaryScreenHeight,
                 screenFrameCocoa: screen.frame,
-                visibleFrameCocoa: screen.visibleFrame,
-                safeAreaTopInset: screen.safeAreaInsets.top,
+                visibleFrameCocoa: screen.shellWorkFrame,
+                safeAreaTopInset: 0,
                 auxiliaryTopLeftWidth: screen.auxiliaryTopLeftArea?.width ?? 0,
                 auxiliaryTopRightWidth: screen.auxiliaryTopRightArea?.width ?? 0,
                 barHeight: CGFloat(model.config.windowBarHeight),
-                taskbarHeight: CGFloat(model.config.taskbarHeight)
+                taskbarHeight: CGFloat(model.config.taskbarHeight),
+                replacingTitleHeight: meta.replaceableTitleHeight,
+                maximizedCaptionHeight: snapManager.maximizedCaptionHeight(on: screen, bundleID: bundleID)
                ) {
                 let bgBarRectCocoa = layout.frameCocoa
                 let bgBarAXRect = WindowChromeGeometry.cocoaRectToAX(bgBarRectCocoa, primaryScreenHeight: primaryScreenHeight)
@@ -1204,7 +1523,7 @@ public final class WindowChromeBarController: NSObject {
                             defer: false
                         )
                         p.allowsNotchAreaPlacement = true
-                        p.appearance = NSAppearance(named: .darkAqua)
+                        p.animationBehavior = .none
                         p.level = .floating
                         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
                         p.backgroundColor = .clear
@@ -1257,7 +1576,8 @@ public final class WindowChromeBarController: NSObject {
                     if entry.panel.level != level { entry.panel.level = level }
                     entry.panel.ignoresMouseEvents = true
                     setPanelFrameFast(entry.panel, to: effectivePanelCocoa)
-                    if WindowChromeGeometry.isFullyOccluded(bgPanelAXRect, occludedBy: baseOccluders + frontRects) {
+                    if WindowChromeGeometry.isFullyOccluded(snap.axBounds, occludedBy: baseOccluders + frontRects)
+                        || WindowChromeGeometry.isFullyOccluded(bgPanelAXRect, occludedBy: baseOccluders + frontRects) {
                         if entry.panel.isVisible { entry.panel.orderOut(nil) }
                     } else if !entry.panel.isVisible {
                         entry.panel.displayIfNeeded()
@@ -1287,10 +1607,14 @@ public final class WindowChromeBarController: NSObject {
                     }
                     backgroundMasks[snap.windowID] = entry
                     setPanelFrameFast(entry.panel, to: cocoaRect)
-                    updateMaskVisibility(entry, frontRects: frontRects) {
+                    updateMaskVisibility(entry, frontRects: frontRects) { hidden in
+                        let caption = self.backgroundBars[snap.windowID]
                         meta.samples.update(
                             view: entry.view, windowID: snap.windowID, window: snap.axBounds,
-                            mask: rect, active: false, title: meta.title, moving: self.isExternalMouseDragging
+                            bar: caption?.panel, notch: caption?.barState.isNotchDocked == true,
+                            mask: rect, active: false, title: meta.title, moving: hidden || self.isReportingInteraction,
+                            sidebar: bundleID == "com.apple.systempreferences" && !meta.capabilities.isDialog
+                                ? self.settingsSidebar : nil
                         )
                     }
                 }
@@ -1333,13 +1657,27 @@ public final class WindowChromeBarController: NSObject {
         meta.element = win.element
         meta.isFullScreen = win.isFullScreen
         if forceRefresh || meta.windowSize != win.axFrame.size || now - meta.checkedAt >= 1 {
-            meta.windowSize = win.axFrame.size
             meta.checkedAt = now
-            let chrome = AccessibilityBridge.windowChrome(for: win.element, isFileExplorer: isFileExplorer)
+            // Reuse a recent offset only across animation frames. A normal
+            // refresh must be able to correct an initial launch measurement.
+            let recent = meta.windowSize == win.axFrame.size && now - (meta.lastMeasurement ?? 0) < 0.8
+            let chrome = AccessibilityBridge.windowChrome(
+                for: win.element, isFileExplorer: isFileExplorer, window: win,
+                priorMask: recent ? meta.trafficLightRelOffset : nil
+            )
             if let chrome { meta.capabilities = chrome.capabilities }
+            guard let chrome, chrome.geometryIsStable else {
+                // The window moved between reading its frame and its buttons.
+                // Reuse the last good offsets and retry at the next refresh.
+                meta.checkedAt = 0
+                if win.windowID != 0 { cachedWindowMeta[win.windowID] = meta }
+                return meta
+            }
+            meta.replaceableTitleHeight = chrome.replaceableTitleHeight
+            meta.windowSize = win.axFrame.size
             if isFileExplorer && !meta.capabilities.isDialog {
                 meta.trafficLightRelOffset = nil
-            } else if let rect = chrome?.mask?.relativeRect {
+            } else if let rect = chrome.mask?.relativeRect {
                 meta.trafficLightRelOffset = rect
                 meta.lastMeasurement = now
             } else if now - (meta.lastMeasurement ?? 0) > 5 {
@@ -1394,6 +1732,7 @@ public final class WindowChromeBarController: NSObject {
         )
         maskPanel.allowsNotchAreaPlacement = true
         maskPanel.level = .floating
+        maskPanel.animationBehavior = .none
         maskPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         maskPanel.backgroundColor = .clear
         maskPanel.isOpaque = false
@@ -1436,10 +1775,16 @@ public final class WindowChromeBarController: NSObject {
         }
 
         if let view = trafficLightMaskView {
+            let sidebar = currentBundleID == "com.apple.systempreferences" && !meta.capabilities.isDialog
+                ? settingsSidebar : nil
             meta.samples.update(
                 view: view, windowID: win.windowID, window: win.axFrame,
-                mask: axMaskRect, active: true, title: meta.title, moving: isExternalMouseDragging
+                bar: panel, notch: state.isNotchDocked,
+                mask: axMaskRect, active: true, title: meta.title, moving: isReportingInteraction,
+                sidebar: sidebar,
+                excluding: isFinishingDragDrop && sidebar != nil ? dragPresentation?.captureExclusions ?? [] : []
             )
+            if meta.samples.isSamplingDrop { dropTint = meta.samples }
         }
 
         if let maskPanel = trafficLightMaskPanel {
@@ -1454,12 +1799,29 @@ public final class WindowChromeBarController: NSObject {
     // MARK: - Window Actions (delegated to WindowSnapManager)
 
     public func minimizeCurrentWindow() {
-        guard state.capabilities.allowsMinimize else { return }
-        if let win = currentWindow {
-            AccessibilityBridge.setMinimized(win.element, minimized: true)
-            hideBar()
-        } else {
-            snapManager.minimizeFrontWindow()
+        guard state.capabilities.allowsMinimize, let win = currentWindow,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == win.pid else { return }
+        minimizeWindow(win)
+    }
+
+    private func minimizeWindow(_ win: AXWindowInfo) {
+        let id = win.windowID, pid = win.pid
+        guard !win.isMinimized, !win.isFullScreen, id != kCGNullWindowID,
+              AccessibilityBridge.liveWindowBounds(windowID: id, visibleOwner: pid) != nil,
+              overlayLifecycle.beginDismissal(id, pid: pid) else { return }
+        guard AccessibilityBridge.setMinimized(win.element, minimized: true) else {
+            overlayLifecycle.finishDismissal(id, pid: pid)
+            return
+        }
+        // hideBar() would immediately paint an inactive caption over the
+        // animation. Retire only the panels belonging to the requested window.
+        if currentWindow?.windowID == id, currentWindow?.pid == pid {
+            dismissActiveOverlays()
+        }
+        removeBackgroundOverlays(for: id)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.overlayLifecycle.finishDismissal(id, pid: pid)
+            self?.syncActiveWindow()
         }
     }
 
@@ -1481,22 +1843,66 @@ public final class WindowChromeBarController: NSObject {
     public func closeOrQuitFrontWindow() {
         guard let front = NSWorkspace.shared.frontmostApplication,
               let bundleID = front.bundleIdentifier, bundleID != "com.hackedple.win11shell",
-              let win = AccessibilityBridge.focusedWindow(for: front.processIdentifier) else { return }
-        closeWindow(win, bundleID: bundleID)
+              let win = currentWindow.flatMap({ $0.pid == front.processIdentifier ? $0 : nil })
+                ?? AccessibilityBridge.focusedWindow(for: front.processIdentifier) else { return }
+        requestClose(pid: win.pid, windowID: win.windowID, bundleID: bundleID, requireFocus: true)
     }
 
-    private func closeWindow(_ win: AXWindowInfo, bundleID: String) {
+    private func requestClose(pid: pid_t, windowID: CGWindowID, bundleID: String, requireFocus: Bool) {
+        guard overlayLifecycle.beginDismissal(windowID, pid: pid) else { return }
+        if currentWindow?.windowID == windowID && currentWindow?.pid == pid {
+            cancelWindowDrag()
+            stopFastDragSync()
+            dismissActiveOverlays()
+        }
+        removeBackgroundOverlays(for: windowID)
+        cachedWindowMeta.removeValue(forKey: windowID)
+
+        // Retire the panels before any synchronous AX validation or press.
+        // Recheck identity after yielding so a focus change cannot close a
+        // different window. A rejected action immediately restores the bar.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let target = requireFocus
+                ? AccessibilityBridge.focusedWindow(for: pid)
+                : AccessibilityBridge.standardWindows(for: pid).first { $0.windowID == windowID }
+            guard let win = target, win.windowID == windowID,
+                  !requireFocus || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == bundleID,
+                  let chrome = self.pressClose(win, bundleID: bundleID) else {
+                self.overlayLifecycle.finishDismissal(windowID, pid: pid)
+                self.syncActiveWindow()
+                return
+            }
+            // Only the decision to quit needs to wait for the app to respond.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                guard let self else { return }
+                self.overlayLifecycle.finishDismissal(windowID, pid: pid)
+                self.syncActiveWindow()
+                guard !chrome.capabilities.isDialog, !app.isTerminated,
+                      AccessibilityBridge.hasNoWindows(pid: pid) else { return }
+                switch WindowClosePolicy.decide(
+                    bundleID: bundleID, standardWindowCount: 0,
+                    keepAliveBundleIDs: Set(self.model.config.keepAliveBundleIDs)
+                ) {
+                case .closeWindow: break
+                case .hideApp: app.hide()
+                case .quitApp: app.terminate()
+                }
+            }
+        }
+    }
+
+    private func pressClose(_ win: AXWindowInfo, bundleID: String) -> AccessibilityBridge.WindowChrome? {
         let isExplorer = bundleID == model.config.fileExplorerBundleID
-        guard let app = NSRunningApplication(processIdentifier: win.pid),
-              app.bundleIdentifier == bundleID,
-              let chrome = AccessibilityBridge.windowChrome(for: win.element, isFileExplorer: isExplorer),
-              chrome.capabilities.allowsClose else { return }
+        guard let chrome = AccessibilityBridge.windowChrome(for: win.element, isFileExplorer: isExplorer),
+              chrome.capabilities.allowsClose else { return nil }
         if let close = chrome.closeButton {
-            guard AccessibilityBridge.performPress(close) else { return }
+            guard AccessibilityBridge.performPress(close) else { return nil }
         } else {
             // Explorer hides its native buttons. Only send its Close command
             // after the intended window has focus, including background clicks.
-            guard isExplorer, !chrome.capabilities.isDialog else { return }
+            guard isExplorer, !chrome.capabilities.isDialog else { return nil }
             if NSWorkspace.shared.frontmostApplication?.processIdentifier != win.pid
                 || AccessibilityBridge.focusedWindow(for: win.pid)?.windowID != win.windowID {
                 AccessibilityBridge.focusWindow(win)
@@ -1516,21 +1922,7 @@ public final class WindowChromeBarController: NSObject {
             }
         }
 
-        guard !chrome.capabilities.isDialog else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-            guard let self else { return }
-            self.syncActiveWindow()
-            // A save sheet, a cancelled close or an AX timeout must leave the app alone.
-            guard !app.isTerminated, AccessibilityBridge.hasNoWindows(pid: win.pid) else { return }
-            switch WindowClosePolicy.decide(
-                bundleID: bundleID, standardWindowCount: 0,
-                keepAliveBundleIDs: Set(self.model.config.keepAliveBundleIDs)
-            ) {
-            case .closeWindow: break
-            case .hideApp: app.hide()
-            case .quitApp: app.terminate()
-            }
-        }
+        return chrome
     }
 
     // MARK: - Hardware-Level CGEventTap Window Drag Engine
@@ -1578,8 +1970,7 @@ public final class WindowChromeBarController: NSObject {
         cancelWindowDrag()
         cornerSkirtPanel?.orderOut(nil)
         barHostingView?.resetResizeCursor()
-        fastDragSyncTimer?.invalidate()
-        fastDragSyncTimer = nil
+        stopFastDragSync()
         if let tap = mouseDragTap {
             CGEvent.tapEnable(tap: tap, enable: false)
         }
@@ -1588,9 +1979,7 @@ public final class WindowChromeBarController: NSObject {
         }
         mouseDragTap = nil
         mouseDragRunLoopSource = nil
-        isExternalMouseDragging = false
         isBlockingNativeTitlebarDrag = false
-        nativeDragGuard = nil
         hideAllBackgroundOverlays()
     }
 
@@ -1612,28 +2001,49 @@ public final class WindowChromeBarController: NSObject {
             return Unmanaged.passUnretained(event)
         }
 
-        // Auto-hide still reveals the Mac menu on edge hover. Keep the physical
-        // pointer and the delivered event together, including during a snap drag.
+        // Route the entire selection gesture to the overlay, including a
+        // mouse-up that arrives after the overlay has been dismissed.
         let point = event.location
-        if (type == .mouseMoved || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged),
-           let guarded = MainActor.assumeIsolated({
-               let titleDrag = type == .leftMouseDragged && activeWindowResize == nil &&
-                   (isDraggingTargetWindow || explorerCaptionPress)
-               return guardedMouseLocation?(point, titleDrag)
-           }) {
-            CGWarpMouseCursorPosition(guarded)
-            event.location = guarded
+        let belongsToSnip = MainActor.assumeIsolated {
+            if type == .leftMouseDown {
+                snipOwnsPress = snippingTool?.ownsMouseDown(at: mouseCocoa(at: point)) == true
+            }
+            let owned = snipOwnsPress || snippingTool?.isSelecting == true
+            if type == .leftMouseUp { snipOwnsPress = false }
+            return owned
+        }
+        if belongsToSnip { return Unmanaged.passUnretained(event) }
+
+        // Report both directions so leaving the edge immediately cancels a
+        // pending dismissal. Keep ordinary content drags and resizing untouched.
+        if type == .mouseMoved || type == .leftMouseDragged {
+            let deltaY = event.getIntegerValueField(.mouseEventDeltaY)
+            let guarded = MainActor.assumeIsolated { () -> CGPoint? in
+                let titleDrag = type == .leftMouseDragged && activeWindowResize == nil &&
+                    (isDraggingTargetWindow || explorerCaptionPress)
+                guard type == .mouseMoved || titleDrag else { return nil }
+                return guardedMouseLocation?(point, titleDrag, deltaY)
+            }
+            if let guarded, CGWarpMouseCursorPosition(guarded) == .success {
+                event.location = guarded
+            }
         }
         let locationAX = event.location
         let clickCount = event.getIntegerValueField(.mouseEventClickState)
         let swallow = MainActor.assumeIsolated { () -> Bool in
             switch type {
+            case .mouseMoved:
+                trackCaptionCursor(at: locationAX)
+                return false
             case .leftMouseDown:
                 explorerCaptionPress = false
                 return handleTapMouseDown(locationAX: locationAX, clickCount: clickCount)
             case .leftMouseDragged:
                 return handleTapMouseDragged(locationAX: locationAX)
             case .leftMouseUp:
+                if activeWindowResize == nil && (isDraggingTargetWindow || explorerCaptionPress) {
+                    onTitleDragEnded?(locationAX)
+                }
                 explorerCaptionPress = false
                 return handleTapMouseUp(locationAX: locationAX)
             default:
@@ -1642,6 +2052,45 @@ public final class WindowChromeBarController: NSObject {
         }
 
         return swallow ? nil : Unmanaged.passUnretained(event)
+    }
+
+    // Non-key panels don't consistently get AppKit cursor updates. Use the
+    // same geometry as mouse-down, without AX queries or a drawn cursor.
+    private var trackingBackgroundCursor = false
+    private func trackCaptionCursor(at point: CGPoint) {
+        guard activeWindowResize == nil, !isDraggingTargetWindow else { return }
+        if let panel, panel.isVisible {
+            let screenPoint = mouseCocoa(at: point)
+            if panel.frame.contains(screenPoint) {
+                if trackingBackgroundCursor { NSCursor.arrow.set() }
+                trackingBackgroundCursor = false
+                if isPointInDragZone(screenPoint), let win = currentWindow,
+                   dragCapture == nil, !isFinishingDragDrop {
+                    prepareDragCapture(win)
+                }
+                barHostingView?.updateResizeCursor(forWindowPoint: panel.convertPoint(fromScreen: screenPoint))
+                return
+            }
+            barHostingView?.resetResizeCursor()
+        }
+        for entry in backgroundBars.values where entry.axBarRect.contains(point) && entry.panel.isVisible {
+            let bar = entry.barState
+            let local = CGPoint(x: point.x - entry.axBarRect.minX, y: point.y - entry.axBarRect.minY)
+            guard bar.capabilities.allowsResize, !bar.isNotchDocked, !bar.isMaximized,
+                  !bar.occludedLocalRects.contains(where: { $0.contains(local) }),
+                  let edge = WindowChromeGeometry.windowResizeEdge(
+                    atAXPoint: point, combinedFrameAX: entry.axWindowFrame.union(entry.axBarRect),
+                    titleBarHeight: entry.axBarRect.height,
+                    isLeftClipped: bar.isLeftEdgeClipped, isRightClipped: bar.isRightEdgeClipped
+                  ), edge == .top || edge == .topLeft || edge == .topRight else { continue }
+            ChromeBarHostingView<WindowChromeBarView>.cursor(for: edge).set()
+            trackingBackgroundCursor = true
+            return
+        }
+        if trackingBackgroundCursor {
+            trackingBackgroundCursor = false
+            NSCursor.arrow.set()
+        }
     }
 
     private func isPointInDragZone(_ cocoaPt: NSPoint) -> Bool {
@@ -1677,12 +2126,12 @@ public final class WindowChromeBarController: NSObject {
         return fallbackRect.contains(cocoaPt)
     }
 
-    // The real window stays on screen and keeps focus. Only this click-through
-    // outline moves until the user releases the mouse.
+    // A resize uses a click-through outline so the app reflows once at release.
     private func showDragOutline(for frameAX: CGRect) {
         let primaryH = AccessibilityBridge.primaryScreenHeight()
         let window = WindowChromeGeometry.axRectToCocoa(frameAX, primaryScreenHeight: primaryH)
-        let height = CGFloat(model.config.windowBarHeight)
+        guard let resize = activeWindowResize else { return }
+        let height = snapManager.reservedHeight(for: resize.window.windowID, bundleID: resize.bundleID)
         let rect = CGRect(x: window.minX, y: window.minY, width: window.width, height: window.height + height)
         if dragOutlinePanel == nil {
             let outline = NonActivatingFloatingPanel(
@@ -1717,10 +2166,7 @@ public final class WindowChromeBarController: NSObject {
 
     private func minimizeBackgroundWindow(pid: pid_t, windowID: CGWindowID) {
         if let win = AccessibilityBridge.standardWindows(for: pid).first(where: { $0.windowID == windowID }) {
-            AccessibilityBridge.setMinimized(win.element, minimized: true)
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            self?.syncActiveWindow()
+            minimizeWindow(win)
         }
     }
 
@@ -1734,17 +2180,12 @@ public final class WindowChromeBarController: NSObject {
         syncActiveWindow()
     }
 
-    private func closeBackgroundWindow(pid: pid_t, windowID: CGWindowID, bundleID: String) {
-        guard let win = AccessibilityBridge.standardWindows(for: pid).first(where: { $0.windowID == windowID }) else { return }
-        closeWindow(win, bundleID: bundleID)
-    }
-
     private func beginResize(
         of win: AXWindowInfo, frame: CGRect, screen: NSScreen?, bundleID: String,
         edge: WindowChromeGeometry.WindowResizeEdge, mouseAX: CGPoint, capabilities: WindowChromeCapabilities
     ) {
         let primaryHeight = AccessibilityBridge.primaryScreenHeight()
-        let top = screen.map { primaryHeight - min($0.visibleFrame.maxY, $0.frame.maxY - $0.safeAreaInsets.top) } ?? 0
+        let top = screen.map { primaryHeight - $0.shellWorkFrame.maxY } ?? 0
         let bottom = screen.map { primaryHeight - ($0.frame.minY + CGFloat(model.config.taskbarHeight)) }
         dragGeneration &+= 1
         activeWindowResize = ActiveWindowResize(
@@ -1756,7 +2197,7 @@ public final class WindowChromeBarController: NSObject {
             minimumSize: capabilities.resizeMinimum(
                 for: frame.size, isFileExplorer: bundleID == model.config.fileExplorerBundleID
             ),
-            minWindowTopAX: min(frame.minY, top + CGFloat(model.config.windowBarHeight)),
+            minWindowTopAX: top + snapManager.reservedHeight(for: win.windowID, bundleID: bundleID),
             maxWindowBottomAX: model.config.taskbarAutoHide ? nil : bottom
         )
         ChromeBarHostingView<WindowChromeBarView>.cursor(for: edge).set()
@@ -1766,16 +2207,44 @@ public final class WindowChromeBarController: NSObject {
         setInteractionActive(true)
     }
 
+    private func beginCaptionDrag(of win: AXWindowInfo, at locationAX: CGPoint) {
+        guard let fastFrame = overlayFrame(for: win) else { return }
+        if isExternalMouseDragging { stopFastDragSync() }
+        if win.axFrame != fastFrame { followWindow(win, bounds: fastFrame) }
+        let screen = AccessibilityBridge.screenContaining(axFrame: fastFrame) ?? NSScreen.main ?? NSScreen.screens.first
+        let target = win.withFrame(fastFrame)
+        dragTargetWindow = target
+        dragReservedHeight = snapManager.reservedHeight(for: win.windowID, bundleID: currentBundleID)
+        dragStartMouseAX = locationAX
+        dragWasMaximized = state.capabilities.allowsMaximize && (screen.map { snapManager.shouldRestoreSizeOnDrag(target, on: $0) } ?? false)
+        dragDidCrossThreshold = false
+        dragGeneration &+= 1
+        dragWindowSizeAX = fastFrame.size
+        dragGrabOffsetAX = CGPoint(
+            x: locationAX.x - fastFrame.minX,
+            y: locationAX.y - fastFrame.minY
+        )
+        isDraggingTargetWindow = true
+        prepareDragCapture(target)
+        barHostingView?.resetResizeCursor()
+        setInteractionActive(true)
+        snapManager.suppressGlobalDragMonitor = true
+        snapPanel?.orderOut(nil)
+    }
+
+    // After placement has finished, a new press takes precedence over a
+    // cosmetic refresh. Never interrupt a pending AX position write.
     private func handleTapMouseDown(locationAX: CGPoint, clickCount: Int64) -> Bool {
+        if dropTint != nil { cancelWindowDrag() }
         guard !isFinishingDragDrop else { return false }
         isBlockingNativeTitlebarDrag = false
-        nativeDragGuard = nil
+        nativeClickOnly = false
 
         let primaryH = AccessibilityBridge.primaryScreenHeight()
         let cocoaPt = NSPoint(x: locationAX.x, y: primaryH - locationAX.y)
         let hittingSnapPanel = snapPanel?.isVisible == true && snapPanel?.frame.contains(cocoaPt) == true
 
-        // 0. 8-edge window resize across [bar ∪ window] BEFORE bar drag, NativeDragGuard, and external drag sync.
+        // 0. 8-edge window resize across [bar ∪ window] BEFORE bar drag, native caption tracking, and external drag sync.
         if !hittingSnapPanel,
            canResizeCurrentWindow,
            let panel,
@@ -1815,12 +2284,14 @@ public final class WindowChromeBarController: NSObject {
                         forAXWindowFrame: fastFrame,
                         primaryScreenHeight: primaryH,
                         screenFrameCocoa: $0.frame,
-                        visibleFrameCocoa: $0.visibleFrame,
-                        safeAreaTopInset: $0.safeAreaInsets.top,
+                        visibleFrameCocoa: $0.shellWorkFrame,
+                        safeAreaTopInset: 0,
                         auxiliaryTopLeftWidth: $0.auxiliaryTopLeftArea?.width ?? 0,
                         auxiliaryTopRightWidth: $0.auxiliaryTopRightArea?.width ?? 0,
                         barHeight: barH,
-                        taskbarHeight: CGFloat(model.config.taskbarHeight)
+                        taskbarHeight: CGFloat(model.config.taskbarHeight),
+                        replacingTitleHeight: cachedWindowMeta[win.windowID]?.replaceableTitleHeight ?? 0,
+                        maximizedCaptionHeight: snapManager.maximizedCaptionHeight(on: $0, bundleID: bid)
                     )
                 }
                 let liveBarCocoa = liveLayout?.frameCocoa ?? cachedBarCocoa
@@ -1852,9 +2323,10 @@ public final class WindowChromeBarController: NSObject {
 
         // 1. Clicks inside our chrome bar (logical bar frame, 0pt overlap with app content)
         let activeBarHitRect = logicalBarFrameCocoa.width > 0 ? logicalBarFrameCocoa : (panel?.frame ?? .zero)
-        if let panel, panel.isVisible, activeBarHitRect.contains(cocoaPt) {
+        if let panel, panel.isVisible,
+           WindowChromeGeometry.cocoaRectToAX(activeBarHitRect, primaryScreenHeight: primaryH).contains(locationAX) {
             if let win = currentWindow,
-               isPointInDragZone(cocoaPt) {
+               isPointInDragZone(NSPoint(x: cocoaPt.x, y: min(cocoaPt.y, activeBarHitRect.maxY - 0.5))) {
                 if clickCount == 2 {
                     DispatchQueue.main.async { [weak self] in
                         self?.toggleMaximizeCurrentWindow()
@@ -1862,32 +2334,7 @@ public final class WindowChromeBarController: NSObject {
                     return true
                 }
 
-                let fastFrame = AccessibilityBridge.liveWindowBounds(windowID: win.windowID) ?? win.axFrame
-                let screen = AccessibilityBridge.screenContaining(axFrame: fastFrame) ?? NSScreen.main ?? NSScreen.screens.first
-                dragTargetWindow = AXWindowInfo(
-                    pid: win.pid,
-                    windowID: win.windowID,
-                    title: win.title,
-                    axFrame: fastFrame,
-                    isMinimized: win.isMinimized,
-                    isFullScreen: win.isFullScreen,
-                    element: win.element
-                )
-                dragStartMouseAX = locationAX
-                dragStartWindowFrameAX = fastFrame
-                dragWasMaximized = state.capabilities.allowsMaximize && (screen.map { snapManager.shouldRestoreSizeOnDrag(dragTargetWindow!, on: $0) } ?? false)
-                dragDidCrossThreshold = false
-                dragGeneration &+= 1
-                dragWindowSizeAX = fastFrame.size
-                dragGrabOffsetAX = CGPoint(
-                    x: locationAX.x - fastFrame.minX,
-                    y: locationAX.y - fastFrame.minY
-                )
-                isDraggingTargetWindow = true
-                barHostingView?.resetResizeCursor()
-                setInteractionActive(true)
-                snapManager.suppressGlobalDragMonitor = true
-                snapPanel?.orderOut(nil)
+                beginCaptionDrag(of: win, at: locationAX)
                 return true
             }
             // Menu items & caption buttons on our bar handle their own clicks without launching external drag sync.
@@ -1945,10 +2392,18 @@ public final class WindowChromeBarController: NSObject {
             let button = entry.barState.capabilities.button(atDistanceFromRight: entry.axBarRect.maxX - locationAX.x)
             DispatchQueue.main.async { [weak self] in
                 switch button {
-                case .close: self?.closeBackgroundWindow(pid: pid, windowID: wid, bundleID: bid)
+                case .close: self?.requestClose(pid: pid, windowID: wid, bundleID: bid, requireFocus: false)
                 case .maximize: self?.toggleMaximizeBackgroundWindow(pid: pid, windowID: wid, bundleID: bid)
                 case .minimize: self?.minimizeBackgroundWindow(pid: pid, windowID: wid)
-                case nil: self?.focusBackgroundWindow(pid: pid, windowID: wid)
+                case nil:
+                    guard let self else { return }
+                    self.focusBackgroundWindow(pid: pid, windowID: wid)
+                    // Preserve the first drag on a previously inactive caption.
+                    guard self.isBlockingNativeTitlebarDrag,
+                          let win = self.currentWindow, win.windowID == wid, win.pid == pid,
+                          CGEventSource.buttonState(.hidSystemState, button: .left) else { return }
+                    self.isBlockingNativeTitlebarDrag = false
+                    self.beginCaptionDrag(of: win, at: locationAX)
                 }
             }
             return true
@@ -1991,60 +2446,40 @@ public final class WindowChromeBarController: NSObject {
                 && (win.contentView?.hitTest(win.convertPoint(fromScreen: cocoaPt)) != nil)
         }
 
-        // 5. Arm NativeDragGuard in native OS titlebar band WITHOUT swallowing leftMouseDown (preserves all tabs/buttons/controls).
-        if !hittingShellWindow
-            && model.config.showWindowChromeBar
-            && AccessibilityBridge.hasAccessibilityPermission(prompt: false) {
-            let selfPID = ProcessInfo.processInfo.processIdentifier
-            if let snap = AccessibilityBridge.onScreenNormalWindows().first(where: {
-                $0.pid != selfPID && $0.axBounds.contains(locationAX)
+        // Only intercept a window with its own visible shell frame, and only
+        // when Window Server says that window is foremost under this point.
+        if !hittingShellWindow, model.config.showWindowChromeBar,
+           let snap = AccessibilityBridge.onScreenNormalWindows().first(where: {
+               $0.pid != getpid() && $0.axBounds.contains(locationAX)
+           }) {
+            let id = snap.windowID
+            let focused = currentWindow?.windowID == id && currentWindow?.pid == snap.pid && panel?.isVisible == true
+            let background = backgroundBars[id]
+            let covered = focused || (background?.pid == snap.pid && background?.panel.isVisible == true)
+            if !covered, NSRunningApplication(processIdentifier: snap.pid)?.bundleIdentifier == model.config.fileExplorerBundleID {
+                explorerCaptionPress = WindowChromeGeometry.isInNativeTitlebarBand(
+                    axPoint: locationAX, windowAXFrame: snap.axBounds, titlebarHeight: 40, resizeBorder: 5
+                )
+            }
+            let meta = cachedWindowMeta[id]
+            switch NativeTitlebar.press(at: locationAX, window: snap.axBounds, covered: covered,
+                                       replacedHeight: meta?.replaceableTitleHeight ?? 0,
+                                       lights: meta?.trafficLightRelOffset, hit: {
+                AccessibilityBridge.classifyTitlebarHit(atAXPoint: locationAX, pid: snap.pid)
             }) {
-                let bundleID = NSRunningApplication(processIdentifier: snap.pid)?.bundleIdentifier ?? ""
-                let excluded = bundleID == "com.apple.finder"
-                    || !model.config.usesExternalBar(for: bundleID)
-                let isFullscreen: Bool
-                if let screen = AccessibilityBridge.screenContaining(axFrame: snap.axBounds) {
-                    isFullscreen = WindowChromeGeometry.isFullscreenWindow(
-                        WindowChromeGeometry.axRectToCocoa(snap.axBounds, primaryScreenHeight: primaryH),
-                        on: screen.frame
-                    )
-                } else {
-                    isFullscreen = false
-                }
-
-                // Only the integrated tab strip needs the deeper snap inset.
-                // Leave file drags and native top-corner resizes alone.
-                if bundleID == model.config.fileExplorerBundleID && !isFullscreen {
-                    explorerCaptionPress = WindowChromeGeometry.isInNativeTitlebarBand(
-                        axPoint: locationAX, windowAXFrame: snap.axBounds, titlebarHeight: 40, resizeBorder: 5
-                    )
-                }
-                if !excluded && !isFullscreen {
-                    let trafficLightRel = cachedWindowMeta[snap.windowID]?.trafficLightRelOffset
-                    if let trafficLightRel {
-                        let estimatedH = WindowChromeGeometry.estimatedNativeTitlebarHeight(
-                            trafficLightRelativeRect: trafficLightRel
-                        )
-                        let titlebarH = snap.axBounds.height >= 160
-                            ? min(max(52, estimatedH), snap.axBounds.height * 0.35)
-                            : estimatedH
-                        if WindowChromeGeometry.isInNativeTitlebarBand(
-                            axPoint: locationAX,
-                            windowAXFrame: snap.axBounds,
-                            titlebarHeight: titlebarH,
-                            resizeBorder: 4
-                        ) {
-                            let targetElement = (snap.windowID == currentWindow?.windowID) ? currentWindow?.element : nil
-                            nativeDragGuard = NativeDragGuard(
-                                pid: snap.pid,
-                                windowID: snap.windowID,
-                                element: targetElement,
-                                startOrigin: snap.axBounds.origin
-                            )
-                            return false
-                        }
+            case .block:
+                isBlockingNativeTitlebarDrag = true
+                if !focused {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.focusBackgroundWindow(pid: snap.pid, windowID: id)
                     }
                 }
+                return true
+            case .clickOnly:
+                nativeClickOnly = true
+                return false
+            case .passThrough:
+                break
             }
         }
 
@@ -2056,57 +2491,14 @@ public final class WindowChromeBarController: NSObject {
                 || abs(locationAX.y - f.minY) <= 10
                 || abs(locationAX.y - f.maxY) <= 10
             if nearEdge {
-                isExternalMouseDragging = true
-                startFastDragSyncTimer()
+                startExternalFollow()
             }
         }
         return false
     }
 
     private func handleTapMouseDragged(locationAX: CGPoint) -> Bool {
-        if isBlockingNativeTitlebarDrag {
-            return true
-        }
-        if let guardInfo = nativeDragGuard {
-            if let live = AccessibilityBridge.liveWindowBounds(windowID: guardInfo.windowID),
-               hypot(live.origin.x - guardInfo.startOrigin.x, live.origin.y - guardInfo.startOrigin.y) >= 1.0 {
-                isBlockingNativeTitlebarDrag = true
-                nativeDragGuard = nil
-
-                let axEl = guardInfo.element ?? AccessibilityBridge.standardWindows(for: guardInfo.pid).first(where: { $0.windowID == guardInfo.windowID })?.element
-                if let axEl {
-                    AccessibilityBridge.setPosition(axEl, origin: guardInfo.startOrigin)
-                }
-
-                if let cancelUp = CGEvent(
-                    mouseEventSource: nil,
-                    mouseType: .leftMouseUp,
-                    mouseCursorPosition: locationAX,
-                    mouseButton: .left
-                ) {
-                    cancelUp.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
-                    cancelUp.post(tap: .cgSessionEventTap)
-                }
-
-                let startOrigin = guardInfo.startOrigin
-                let targetWID = guardInfo.windowID
-                let targetPID = guardInfo.pid
-                for delay in [0.015, 0.050] {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                        if let currentBounds = AccessibilityBridge.liveWindowBounds(windowID: targetWID),
-                           hypot(currentBounds.origin.x - startOrigin.x, currentBounds.origin.y - startOrigin.y) >= 1.0 {
-                            let el = axEl ?? AccessibilityBridge.standardWindows(for: targetPID).first(where: { $0.windowID == targetWID })?.element
-                            if let el {
-                                AccessibilityBridge.setPosition(el, origin: startOrigin)
-                            }
-                        }
-                        self?.syncActiveWindow()
-                    }
-                }
-                return true
-            }
-            return false
-        }
+        if isBlockingNativeTitlebarDrag || nativeClickOnly { return true }
 
         if var resize = activeWindowResize {
             let dx = locationAX.x - resize.startMouseAX.x
@@ -2130,40 +2522,197 @@ public final class WindowChromeBarController: NSObject {
             dragDidCrossThreshold = true
             if dragWasMaximized, let screen = AccessibilityBridge.screenContaining(axFrame: win.axFrame) ?? NSScreen.main {
                 dragWindowSizeAX = snapManager.restoreSizeForDrag(window: win, bundleID: currentBundleID, on: screen)
-                dragGrabOffsetAX = CGPoint(x: dragWindowSizeAX.width / 2, y: -CGFloat(model.config.windowBarHeight) / 2)
+                dragGrabOffsetAX = WindowChromeGeometry.restoredGrip(
+                    at: dragStartMouseAX, window: win.axFrame,
+                    captionTop: AccessibilityBridge.primaryScreenHeight() - logicalBarFrameCocoa.maxY,
+                    restoredWidth: dragWindowSizeAX.width, reservedHeight: dragReservedHeight
+                )
             }
+            startCaptionMotion(win)
         }
-        if state.capabilities.allowsMaximize {
-            snapManager.updateDragPreview(mouseLocationCocoa: mouseCocoa(at: locationAX))
-        }
-        if snapManager.currentPreviewZone != nil {
-            dragOutlinePanel?.orderOut(nil)
-        } else {
-            showDragOutline(for: moveTarget(at: locationAX))
-        }
+        latestDragPoint = locationAX
+        updateCaptionMotion(win)
         return true
+    }
+
+    private func clearDragCapture() {
+        dragCapture?.task.cancel()
+        dragCapture = nil
+    }
+
+    // Prepare only on the draggable part of a caption. Discard the short-lived
+    // images even if the user just moves across it without pressing.
+    private func prepareDragCapture(_ win: AXWindowInfo) {
+        guard mouseDragTap != nil, let panel, panel.isVisible, !snipOwnsPress,
+              let screen = panel.screen, let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+        else { clearDragCapture(); return }
+        let height = AccessibilityBridge.primaryScreenHeight()
+        let bar = WindowChromeGeometry.cocoaRectToAX(logicalBarFrameCocoa, primaryScreenHeight: height)
+        let source = bar.union(win.axFrame)
+        if let lights = cachedWindowMeta[win.windowID]?.trafficLightRelOffset {
+            let rect = lights.offsetBy(dx: win.axFrame.minX, dy: win.axFrame.minY)
+            if !bar.contains(rect), trafficLightMaskPanel?.isVisible != true { clearDragCapture(); return }
+        }
+        let windows = [panel, cornerSkirtPanel, trafficLightMaskPanel].compactMap { $0 }.filter(\.isVisible)
+        let request = WindowDragCapture.Request(windowID: win.windowID, owner: win.pid,
+            nativeAX: win.axFrame, sourceAX: source,
+            overlayIDs: Set(windows.map { CGWindowID($0.windowNumber) }), displayID: id, primaryHeight: height,
+            captionID: CGWindowID(panel.windowNumber), caption: bar, buttonsWidth: state.capabilities.captionWidth)
+        let now = ContinuousClock.now
+        if let old = dragCapture, old.request == request, old.start.duration(to: now) < .milliseconds(450) {
+            return
+        }
+        clearDragCapture()
+        let task = Task(priority: .userInitiated) { await WindowDragCapture.capture(request) }
+        dragCapture = (request, now, task)
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard let self, self.dragCapture?.start == now, !self.isDraggingTargetWindow else { return }
+            self.clearDragCapture()
+        }
+    }
+
+    private func startCaptionMotion(_ win: AXWindowInfo) {
+        guard let capture = dragCapture else { startLiveMove(win); return }
+        let generation = dragGeneration
+        waitingForCapture = true
+        // A clipped window needs independent copies of its panels and a
+        // background for each intersecting display. Hover starts these early.
+        let timeout: Duration = .milliseconds(capture.request.clipped ? 340 : 170)
+        // A denied or slow capture must not stall the event tap. Only one
+        // of these completions can claim the gesture.
+        Task { [weak self] in
+            let image = await capture.task.value
+            self?.finishPreparingMotion(image, win: win, generation: generation)
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: timeout)
+            self?.finishPreparingMotion(nil, win: win, generation: generation)
+        }
+    }
+
+    private func finishPreparingMotion(_ image: WindowDragCapture?, win: AXWindowInfo, generation: UInt64) {
+        guard generation == dragGeneration, isDraggingTargetWindow, waitingForCapture,
+              dragTargetWindow?.windowID == win.windowID else { return }
+        waitingForCapture = false
+        clearDragCapture()
+        guard let actual = overlayFrame(for: win) else { cancelWindowDrag(); return }
+        guard let image, actual == win.axFrame,
+              image.source.width >= dragWindowSizeAX.width,
+              image.source.height >= dragWindowSizeAX.height + dragReservedHeight else {
+            startLiveMove(win)
+            updateCaptionMotion(win)
+            return
+        }
+        let target = moveTarget(at: latestDragPoint, previewFor: win.windowID)
+        let presentation = WindowDragPresentation(image)
+        dragPresentation = presentation
+        floatingPlacement = nil
+        let frame = dragSurfaceFrame(for: target)
+        let sidebarMask: CGRect?
+        if currentBundleID == "com.apple.systempreferences", let meta = cachedWindowMeta[win.windowID],
+           meta.pid == win.pid, !meta.capabilities.isDialog, trafficLightMaskPanel?.isVisible == true {
+            // The preview includes both the native window and the caption
+            // above it. Convert native offsets to top-left image coordinates.
+            sidebarMask = meta.trafficLightRelOffset?.offsetBy(
+                dx: 0, dy: image.source.height - win.axFrame.height
+            )
+        } else {
+            sidebarMask = nil
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        presentation.present(windowID: win.windowID, frame: frame, captionHeight: logicalBarFrameCocoa.height,
+                             buttonsWidth: state.capabilities.captionWidth,
+                             hiddenTitleHeight: image.source.height - win.axFrame.height - dragReservedHeight,
+                             sidebarMask: sidebarMask)
+        // The source is covered. Unclip all previously hidden background
+        // controls once. The moving panel itself occludes them from now on.
+        updateBackgroundMaskOcclusionInMemory(
+            previous: WindowChromeGeometry.cocoaRectToAX(image.source, primaryScreenHeight: AccessibilityBridge.primaryScreenHeight()),
+            draggedWindowAXFrame: .zero, draggedBarAXRect: nil
+        )
+        panel?.orderOut(nil)
+        cornerSkirtPanel?.orderOut(nil)
+        trafficLightMaskPanel?.orderOut(nil)
+        snapManager.setMovingSurfaceVisible(true)
+        CATransaction.commit()
+    }
+
+    private func dragSurfaceFrame(for target: CGRect) -> CGRect {
+        var frame = WindowChromeGeometry.axRectToCocoa(target, primaryScreenHeight: AccessibilityBridge.primaryScreenHeight())
+        frame.size.height += dragReservedHeight
+        return frame
+    }
+
+    private func startLiveMove(_ win: AXWindowInfo) {
+        liveMove = LiveWindowMove(frame: win.axFrame, write: { target, restore in
+            AccessibilityBridge.moveDuringDrag(win, target: target, restore: restore)
+        }, update: { [weak self] accepted in
+            guard let self, let current = self.currentWindow,
+                  current.windowID == win.windowID, current.pid == win.pid,
+                  self.dragTargetWindow?.windowID == win.windowID,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == win.pid else { return }
+            // The worker already validated this sample's owner and visibility.
+            self.followWindow(current, bounds: accepted)
+        })
+        startFastDragSyncTimer()
+    }
+
+    private func updateCaptionMotion(_ win: AXWindowInfo) {
+        let locationAX = latestDragPoint
+        if let dragPresentation {
+            let target = moveTarget(at: locationAX, previewFor: win.windowID)
+            dragPresentation.move(to: dragSurfaceFrame(for: target).origin)
+            return
+        }
+        liveMove?.request { [weak self] in
+            guard let self, self.dragTargetWindow?.windowID == win.windowID else { return nil }
+            return self.moveTarget(at: locationAX, previewFor: win.windowID)
+        }
     }
 
     private func mouseCocoa(at locationAX: CGPoint) -> NSPoint {
         NSPoint(x: locationAX.x, y: AccessibilityBridge.primaryScreenHeight() - locationAX.y)
     }
 
-    private func moveTarget(at locationAX: CGPoint) -> CGRect {
-        let point = mouseCocoa(at: locationAX)
-        let screen = NSScreen.screens.first { $0.frame.contains(point) }
-            ?? AccessibilityBridge.screenContaining(axFrame: dragStartWindowFrameAX)
-        let screenTop = screen.map {
-            AccessibilityBridge.primaryScreenHeight() - min($0.visibleFrame.maxY, $0.frame.maxY - $0.safeAreaInsets.top)
-        } ?? 0
+    private func moveTarget(at locationAX: CGPoint, previewFor windowID: CGWindowID) -> CGRect {
+        let primaryHeight = AccessibilityBridge.primaryScreenHeight()
+        let point = CGPoint(x: locationAX.x, y: primaryHeight - locationAX.y)
+        let screen = snapManager.screenForMouse(point)
+        var screenTop: CGFloat = 0
+        if let screen {
+            let frame = screen.frame, visible = screen.shellWorkFrame
+            screenTop = primaryHeight - visible.maxY
+            // Avoid another screen and work-area lookup for interior motion.
+            if state.capabilities.allowsMaximize,
+               WindowChromeGeometry.dragSnapZone(forMouseCocoa: point, screenFrameCocoa: frame,
+                                                  visibleFrameCocoa: visible) != nil {
+                snapManager.updateDragPreview(mouseLocationCocoa: point, windowID: windowID, bundleID: currentBundleID)
+            } else {
+                snapManager.cancelDragPreview()
+            }
+        }
         return CGRect(
             x: (locationAX.x - dragGrabOffsetAX.x).rounded(),
-            y: max(screenTop + CGFloat(model.config.windowBarHeight), (locationAX.y - dragGrabOffsetAX.y).rounded()),
+            y: max(screenTop + dragReservedHeight, (locationAX.y - dragGrabOffsetAX.y).rounded()),
             width: dragWindowSizeAX.width, height: dragWindowSizeAX.height
         )
     }
 
     private func cancelWindowDrag() {
         dragGeneration &+= 1
+        // Don't let a late preview read delay the first unobstructed read.
+        dropTint?.interruptCapture()
+        dropTint = nil
+        clearDragCapture()
+        waitingForCapture = false
+        dragPresentation?.dismiss()
+        dragPresentation = nil
+        snapManager.setMovingSurfaceVisible(false)
+        liveMove?.cancel()
+        liveMove = nil
+        stopFastDragSync()
         if activeWindowResize != nil { NSCursor.arrow.set() }
         activeWindowResize = nil
         isFinishingDragDrop = false
@@ -2177,16 +2726,15 @@ public final class WindowChromeBarController: NSObject {
     }
 
     private func handleTapMouseUp(locationAX: CGPoint) -> Bool {
-        nativeDragGuard = nil
+        nativeClickOnly = false
         if isBlockingNativeTitlebarDrag {
             isBlockingNativeTitlebarDrag = false
             return true
         }
         if isExternalMouseDragging {
-            isExternalMouseDragging = false
-            fastDragSyncTimer?.invalidate()
-            fastDragSyncTimer = nil
+            stopFastDragSync()
             DispatchQueue.main.async { [weak self] in self?.syncActiveWindow() }
+            return false
         }
 
         let resize = activeWindowResize
@@ -2196,9 +2744,14 @@ public final class WindowChromeBarController: NSObject {
             return true
         }
 
-        let target = resize?.frame(at: locationAX) ?? moveTarget(at: locationAX)
+        // The last drag event may still be coalesced behind a slow AX write.
+        // Resolve the release position and snap zone before retiring the worker.
+        let target = resize?.frame(at: locationAX) ?? moveTarget(at: locationAX, previewFor: win.windowID)
+        dragPresentation?.move(to: dragSurfaceFrame(for: target).origin)
         let bundleID = resize?.bundleID ?? currentBundleID
         let canSnap = resize == nil && state.capabilities.allowsMaximize
+        let preview = snapManager.takeDragPreview(at: mouseCocoa(at: locationAX), windowID: win.windowID)
+        dragOutlinePanel?.orderOut(nil)
         let clearRestore = resize != nil || dragWasMaximized
         let generation = dragGeneration
         if resize != nil {
@@ -2210,85 +2763,123 @@ public final class WindowChromeBarController: NSObject {
         isDraggingTargetWindow = false
         isFinishingDragDrop = true
 
-        // Never block the event tap on a cross-process AX call. Commit once,
-        // then align the bar to the bounds the application actually accepted.
-        DispatchQueue.main.async { [weak self] in
+        // Drain a position already sent to the app before a snap or final
+        // placement. Retain the original frame for Restore after snapping.
+        let move = liveMove
+        move?.cancel()
+        Task { @MainActor [weak self] in
+            let lastFrame = await move?.finish()
             guard let self, self.dragGeneration == generation else { return }
             defer {
-                self.cancelWindowDrag()
-                self.syncActiveWindow()
+                if self.dragGeneration == generation {
+                    self.cancelWindowDrag()
+                    self.syncActiveWindow()
+                }
             }
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == win.pid else { return }
-            let snapped = canSnap && self.snapManager.commitDragSnapIfActive(window: win, bundleID: bundleID)
-            if !snapped {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == win.pid,
+                  self.overlayFrame(for: win) != nil else { return }
+            let accepted = move == nil ? win.axFrame :
+                (AccessibilityBridge.liveWindowBounds(windowID: win.windowID) ?? lastFrame ?? win.axFrame)
+            var expected = target
+            if canSnap, let preview {
+                expected = self.snapManager.applySnapZone(preview.zone, to: win, bundleID: bundleID,
+                    screen: preview.screen, currentFrame: accepted) ?? accepted
+            } else {
                 if clearRestore { self.snapManager.clearSavedRestoreFrame(for: win, bundleID: bundleID) }
-                AccessibilityBridge.applyWindowChange(win, to: target, resizeEdge: resize?.edge)
+                var destination = target
+                if move != nil && accepted.size != win.axFrame.size { destination.size = accepted.size }
+                if let move, destination.size == accepted.size {
+                    if move.needsFinalPosition(destination.origin, observed: accepted.origin) {
+                        let origin = destination.origin
+                        await Task.detached(priority: .userInitiated) {
+                            _ = AccessibilityBridge.setPosition(win.element, origin: origin, timeout: 0.04)
+                        }.value
+                    }
+                } else {
+                    AccessibilityBridge.applyWindowChange(win.withFrame(accepted), to: destination, resizeEdge: resize?.edge)
+                }
             }
-            if self.currentWindow?.windowID == win.windowID {
+            if self.dragPresentation != nil {
+                // Keep the preview until Window Server publishes the drop.
+                // Restore all three real panels before removing the preview.
+                var handoff = WindowDropHandoff(start: win.axFrame, destination: expected)
+                while self.dragGeneration == generation, self.currentWindow?.windowID == win.windowID,
+                      let frame = self.overlayFrame(for: win) {
+                    if handoff.ready(at: frame) {
+                        self.followWindow(win, bounds: frame)
+                        self.panel?.displayIfNeeded()
+                        // System Settings composites its sidebar against the
+                        // new desktop. Keep the matching preview visible until
+                        // its replacement is painted, with a bounded wait.
+                        if let samples = self.dropTint {
+                            let deadline = ContinuousClock.now.advanced(by: .milliseconds(160))
+                            while samples.isSamplingDrop, ContinuousClock.now < deadline,
+                                  self.dragGeneration == generation,
+                                  !CGEventSource.buttonState(.hidSystemState, button: .left) {
+                                try? await Task.sleep(for: .milliseconds(4))
+                            }
+                        }
+                        guard self.dragGeneration == generation else { return }
+                        self.trafficLightMaskPanel?.displayIfNeeded()
+                        break
+                    }
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+            } else if self.dragGeneration == generation, self.currentWindow?.windowID == win.windowID {
                 self.syncOverlayPositionsFromWindowServer()
             }
         }
         return true
     }
 
-    private func startFastDragSyncTimer() {
+    private func startExternalFollow() {
+        isExternalMouseDragging = true
+        setInteractionActive(true)
+        startFastDragSyncTimer()
+    }
+
+    private func stopFastDragSync() {
+        if isExternalMouseDragging {
+            if let id = currentWindow?.windowID { cachedWindowMeta[id]?.checkedAt = 0 }
+            setInteractionActive(false)
+        }
+        isExternalMouseDragging = false
         fastDragSyncTimer?.invalidate()
-        fastDragSyncTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isExternalMouseDragging else { return }
+        fastDragSyncTimer = nil
+    }
+
+    private func startFastDragSyncTimer() {
+        guard fastDragSyncTimer == nil else { return }
+        // A successful AX write can return before Window Server displays it.
+        // Keep following even when the pointer pauses and no new write arrives.
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isExternalMouseDragging || self.liveMove != nil else { return }
+                if let move = self.liveMove, !move.needsWindowSample() { return }
                 self.syncOverlayPositionsFromWindowServer()
             }
         }
+        fastDragSyncTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func dragCurrentWindow(deltaX: CGFloat, deltaY: CGFloat) {
-        guard let win = currentWindow, panel != nil else { return }
-        if !isDraggingTargetWindow {
-            setInteractionActive(true)
+    // When the session tap is unavailable, use the same absolute grab point
+    // and coalesced writer. Never wait for another app in an AppKit mouse loop.
+    private func handleAppKitDrag(_ event: NSEvent) {
+        let mouse = NSEvent.mouseLocation
+        let point = event.cgEvent?.location ?? CGPoint(x: mouse.x, y: AccessibilityBridge.primaryScreenHeight() - mouse.y)
+        switch event.type {
+        case .leftMouseDown:
+            if dropTint != nil { cancelWindowDrag() }
+            guard !isFinishingDragDrop, !isDraggingTargetWindow, let win = currentWindow else { return }
+            beginCaptionDrag(of: win, at: point)
+        case .leftMouseDragged where isDraggingTargetWindow:
+            _ = handleTapMouseDragged(locationAX: point)
+        case .leftMouseUp where isDraggingTargetWindow:
+            onTitleDragEnded?(point)
+            _ = handleTapMouseUp(locationAX: point)
+        default: break
         }
-        isDraggingTargetWindow = true
-        snapManager.suppressGlobalDragMonitor = true
-        let primaryH = AccessibilityBridge.primaryScreenHeight()
-        let barH = CGFloat(model.config.windowBarHeight)
-        let screen = AccessibilityBridge.screenContaining(axFrame: win.axFrame)
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        let screenTopAX = screen.map { primaryH - min($0.visibleFrame.maxY, $0.frame.maxY - $0.safeAreaInsets.top) } ?? 0
-        let minTopAX = screenTopAX + barH
-        let newOrigin = CGPoint(
-            x: win.axFrame.origin.x + deltaX,
-            y: max(minTopAX, win.axFrame.origin.y - deltaY)
-        )
-        AccessibilityBridge.setPosition(win.element, origin: newOrigin)
-        let actualFrame = AccessibilityBridge.liveWindowBounds(windowID: win.windowID)
-            ?? CGRect(origin: newOrigin, size: win.axFrame.size)
-        let updated = AXWindowInfo(
-            pid: win.pid,
-            windowID: win.windowID,
-            title: win.title,
-            axFrame: actualFrame,
-            isMinimized: win.isMinimized,
-            isFullScreen: win.isFullScreen,
-            element: win.element
-        )
-        currentWindow = updated
-        _ = applyOverlayFramesFast(
-            forLiveBounds: actualFrame,
-            windowID: win.windowID,
-            primaryScreenHeight: primaryH,
-            includeBackgroundMasks: false
-        )
-        if state.capabilities.allowsMaximize { snapManager.updateDragPreview(mouseLocationCocoa: NSEvent.mouseLocation) }
-    }
-
-    private func finishDraggingCurrentWindow() {
-        let win = currentWindow
-        let bid = currentBundleID.isEmpty ? nil : currentBundleID
-        isDraggingTargetWindow = false
-        setInteractionActive(false)
-        snapManager.suppressGlobalDragMonitor = false
-        if state.capabilities.allowsMaximize { _ = snapManager.commitDragSnapIfActive(window: win, bundleID: bid) }
-        syncActiveWindow()
     }
 
     // MARK: - Live Mirrored App Menus
@@ -2388,18 +2979,22 @@ public final class WindowChromeBarController: NSObject {
 }
 
 private struct WindowChromeBarView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let state: WindowChromeBarState
     let onMenuClick: (MirroredMenuItem, NSView) -> Void
     let onOverflowMenusClick: ([MirroredMenuItem], NSView) -> Void
     let onDragZoneReady: (NSView) -> Void
     let onLeftDragZoneReady: (NSView) -> Void
-    let onDragDelta: (CGFloat, CGFloat) -> Void
-    let onDragEnded: () -> Void
+    let onDragEvent: (NSEvent) -> Void
     let onDoubleClickTitle: () -> Void
     let onMinimize: () -> Void
     let onMaximize: () -> Void
     let onClose: () -> Void
     let onHoverMaximize: (Bool, NSRect) -> Void
+
+    private var appearance: ChromeBarAppearance {
+        ChromeBarAppearance(colorScheme, notch: state.isNotchDocked)
+    }
 
     var body: some View {
         let barHeight = state.barHeight
@@ -2439,9 +3034,9 @@ private struct WindowChromeBarView: View {
                             .layoutPriority(1)
                         ChromeTitleDragArea(
                             title: "",
+                            titleColor: appearance.titleForeground,
                             onViewReady: onLeftDragZoneReady,
-                            onDragDelta: onDragDelta,
-                            onDragEnded: onDragEnded,
+                            onDragEvent: onDragEvent,
                             onDoubleClick: onDoubleClickTitle
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2457,9 +3052,9 @@ private struct WindowChromeBarView: View {
                     HStack(spacing: 0) {
                         ChromeTitleDragArea(
                             title: state.windowTitle,
+                            titleColor: appearance.titleForeground,
                             onViewReady: onDragZoneReady,
-                            onDragDelta: onDragDelta,
-                            onDragEnded: onDragEnded,
+                            onDragEvent: onDragEvent,
                             onDoubleClick: onDoubleClickTitle
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2480,9 +3075,9 @@ private struct WindowChromeBarView: View {
 
                     ChromeTitleDragArea(
                         title: state.windowTitle,
+                        titleColor: appearance.titleForeground,
                         onViewReady: onDragZoneReady,
-                        onDragDelta: onDragDelta,
-                        onDragEnded: onDragEnded,
+                        onDragEvent: onDragEvent,
                         onDoubleClick: onDoubleClickTitle
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2496,31 +3091,17 @@ private struct WindowChromeBarView: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: barHeight)
-        .background {
-            if state.isNotchDocked {
-                ChromeBarAppearance.notchFillColor
-                    .overlay(
-                        Rectangle()
-                            .frame(height: 0.5)
-                            .foregroundStyle(Color.white.opacity(0.14)),
-                        alignment: .bottom
-                    )
-            } else {
-                ChromeBarAppearance.fillColor
-            }
-        }
+        .background(appearance.fill(active: true))
         .overlay(alignment: .bottom) {
-            if !state.isNotchDocked {
-                Rectangle()
-                    .frame(height: 0.5)
-                    .foregroundStyle(ChromeBarAppearance.bottomDividerColor)
-                    .allowsHitTesting(false)
-            }
+            Rectangle()
+                .frame(height: 0.5)
+                .foregroundStyle(appearance.divider)
+                .allowsHitTesting(false)
         }
         .overlay {
             if !state.isNotchDocked {
                 barShape
-                    .strokeBorder(ChromeBarAppearance.outerBorderColor, lineWidth: 0.75)
+                    .strokeBorder(appearance.outerBorder, lineWidth: 0.75)
                     .allowsHitTesting(false)
             }
         }
@@ -2538,7 +3119,7 @@ private struct WindowChromeBarView: View {
             if let icon = state.appIcon {
                 Image(nsImage: icon)
                     .resizable()
-                    .frame(width: 15, height: 15)
+                    .frame(width: 16, height: 16)
                     .padding(.leading, 8)
             }
 
@@ -2546,13 +3127,13 @@ private struct WindowChromeBarView: View {
             let overflowMenus = Array(state.menuItems.dropFirst(visibleCount))
 
             ForEach(Array(visibleMenus.enumerated()), id: \.offset) { _, item in
-                MenuAnchorButton(title: item.title) { anchorView in
+                MenuAnchorButton(title: item.title, appearance: appearance) { anchorView in
                     onMenuClick(item, anchorView)
                 }
             }
 
             if !overflowMenus.isEmpty {
-                MenuAnchorButton(title: "•••") { anchorView in
+                MenuAnchorButton(title: "•••", appearance: appearance) { anchorView in
                     onOverflowMenusClick(overflowMenus, anchorView)
                 }
             }
@@ -2564,6 +3145,7 @@ private struct WindowChromeBarView: View {
             ForEach(state.capabilities.buttons, id: \.self) { button in
                 CaptionButton(
                     button: button,
+                    appearance: appearance,
                     isMaximized: state.isMaximized,
                     isHoveringResizeEdge: state.isHoveringResizeEdge,
                     height: height,
@@ -2576,20 +3158,43 @@ private struct WindowChromeBarView: View {
 }
 
 private extension WindowCaptionButton {
-    func symbol(maximized: Bool) -> String {
-        switch self {
-        case .minimize: "minus"
-        case .maximize: maximized ? "square.on.square" : "square"
-        case .close: "xmark"
-        }
-    }
-
     func label(maximized: Bool) -> String {
         switch self {
         case .minimize: "Minimize"
         case .maximize: maximized ? "Restore" : "Maximize"
         case .close: "Close"
         }
+    }
+}
+
+/// The same ten-point strokes as Explorer, including the overlapping restore squares.
+private struct CaptionGlyph: View {
+    let button: WindowCaptionButton
+    let isMaximized: Bool
+
+    var body: some View {
+        Path { path in
+            switch button {
+            case .minimize:
+                path.move(to: CGPoint(x: 0, y: 5.5))
+                path.addLine(to: CGPoint(x: 10, y: 5.5))
+            case .maximize where isMaximized:
+                path.addRect(CGRect(x: 0.5, y: 2.5, width: 7, height: 7))
+                path.move(to: CGPoint(x: 2.5, y: 2.5))
+                path.addLines([CGPoint(x: 2.5, y: 0.5), CGPoint(x: 9.5, y: 0.5),
+                               CGPoint(x: 9.5, y: 7.5), CGPoint(x: 7.5, y: 7.5)])
+            case .maximize:
+                path.addRoundedRect(in: CGRect(x: 0.5, y: 0.5, width: 9, height: 9),
+                                    cornerSize: CGSize(width: 1, height: 1))
+            case .close:
+                path.move(to: .zero)
+                path.addLine(to: CGPoint(x: 10, y: 10))
+                path.move(to: CGPoint(x: 10, y: 0))
+                path.addLine(to: CGPoint(x: 0, y: 10))
+            }
+        }
+        .stroke(lineWidth: 1)
+        .frame(width: 10, height: 10)
     }
 }
 
@@ -2601,8 +3206,7 @@ private struct CaptionGlyphs: View {
     var body: some View {
         HStack(spacing: 0) {
             ForEach(capabilities.buttons, id: \.self) { button in
-                Image(systemName: button.symbol(maximized: isMaximized))
-                    .font(.system(size: 10.5, weight: .medium))
+                CaptionGlyph(button: button, isMaximized: isMaximized)
                     .frame(width: WindowChromeCapabilities.buttonWidth, height: height)
             }
         }
@@ -2611,9 +3215,11 @@ private struct CaptionGlyphs: View {
 }
 
 private struct CornerSkirtOverlayView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let state: CornerSkirtState
 
     var body: some View {
+        let appearance = ChromeBarAppearance(colorScheme)
         let roundLeft = !state.isLeftEdgeClipped
         let roundRight = !state.isRightEdgeClipped
         let shape = CornerSkirtCutoutShape(
@@ -2623,18 +3229,18 @@ private struct CornerSkirtOverlayView: View {
             roundTopLeft: roundLeft,
             roundTopRight: roundRight
         )
-        ChromeBarAppearance.fillColor
+        appearance.fill(active: true)
             .overlay(alignment: .leading) {
                 if roundLeft {
                     Rectangle()
-                        .fill(ChromeBarAppearance.outerBorderColor)
+                        .fill(appearance.outerBorder)
                         .frame(width: 0.75)
                 }
             }
             .overlay(alignment: .trailing) {
                 if roundRight {
                     Rectangle()
-                        .fill(ChromeBarAppearance.outerBorderColor)
+                        .fill(appearance.outerBorder)
                         .frame(width: 0.75)
                 }
             }
@@ -2644,9 +3250,11 @@ private struct CornerSkirtOverlayView: View {
 }
 
 private struct BackgroundChromeBarView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let state: BackgroundChromeBarState
 
     var body: some View {
+        let appearance = ChromeBarAppearance(colorScheme, notch: state.isNotchDocked)
         let barHeight = state.barHeight
         let skirtHeight = state.isNotchDocked ? 0 : state.cornerSkirtHeight
         let topRadius: CGFloat = (state.isNotchDocked || state.isMaximized) ? 0 : ChromeBarAppearance.floatingTopCornerRadius
@@ -2667,7 +3275,8 @@ private struct BackgroundChromeBarView: View {
                     if let icon = state.appIcon {
                         Image(nsImage: icon)
                             .resizable()
-                            .frame(width: 14, height: 14)
+                            .frame(width: 16, height: 16)
+                            .opacity(0.72)
                             .padding(.leading, 8)
                     }
 
@@ -2678,8 +3287,8 @@ private struct BackgroundChromeBarView: View {
                     Spacer(minLength: 8)
 
                     Text(state.windowTitle)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(ChromeBarAppearance.inactiveTitleForeground)
+                        .font(.system(size: 12))
+                        .foregroundStyle(appearance.inactiveForeground)
                         .lineLimit(1)
                         .truncationMode(.tail)
 
@@ -2688,7 +3297,7 @@ private struct BackgroundChromeBarView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 CaptionGlyphs(capabilities: state.capabilities, height: barHeight, isMaximized: state.isMaximized)
-                    .foregroundStyle(ChromeBarAppearance.inactiveCaptionForeground)
+                    .foregroundStyle(appearance.inactiveForeground)
             }
             .frame(height: barHeight)
 
@@ -2698,18 +3307,12 @@ private struct BackgroundChromeBarView: View {
             }
         }
         .frame(height: barHeight + skirtHeight, alignment: .top)
-        .background {
-            if state.isNotchDocked {
-                ChromeBarAppearance.inactiveNotchFillColor
-            } else {
-                ChromeBarAppearance.inactiveFillColor
-            }
-        }
+        .background(appearance.fill(active: false))
         .overlay(alignment: .top) {
             if !state.isNotchDocked {
                 Rectangle()
                     .frame(height: 0.5)
-                    .foregroundStyle(ChromeBarAppearance.bottomDividerColor)
+                    .foregroundStyle(appearance.divider)
                     .offset(y: barHeight - 0.5)
                     .allowsHitTesting(false)
             }
@@ -2723,7 +3326,7 @@ private struct BackgroundChromeBarView: View {
                     topTrailingRadius: roundRight ? topRadius : 0,
                     style: .continuous
                 )
-                .strokeBorder(ChromeBarAppearance.inactiveOuterBorderColor, lineWidth: 0.75)
+                .strokeBorder(appearance.divider, lineWidth: 0.75)
                 .allowsHitTesting(false)
             }
         }
@@ -2751,6 +3354,7 @@ private final class WindowDragOutlineView: NSView {
 
 private struct MenuAnchorButton: View {
     let title: String
+    let appearance: ChromeBarAppearance
     let onPress: (NSView) -> Void
     @State private var hovered = false
     @State private var anchorNSView: NSView?
@@ -2762,15 +3366,15 @@ private struct MenuAnchorButton: View {
             }
         } label: {
             Text(title)
-                .font(.system(size: 11.5, weight: .regular))
-                .foregroundStyle(ChromeBarAppearance.menuForeground)
+                .font(.system(size: 12))
+                .foregroundStyle(appearance.foreground)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 6)
-                .padding(.vertical, 3)
+                .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(hovered ? ChromeBarAppearance.hoverFill : .clear)
+                        .fill(hovered ? appearance.hoverFill : .clear)
                 )
         }
         .buttonStyle(.plain)
@@ -2796,6 +3400,7 @@ private struct AnchorViewFinder: NSViewRepresentable {
 
 private struct CaptionButton: View {
     let button: WindowCaptionButton
+    let appearance: ChromeBarAppearance
     let isMaximized: Bool
     let isHoveringResizeEdge: Bool
     let height: CGFloat
@@ -2808,11 +3413,10 @@ private struct CaptionButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: button.symbol(maximized: isMaximized))
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(hovered ? .white : ChromeBarAppearance.captionForeground)
+            CaptionGlyph(button: button, isMaximized: isMaximized)
+                .foregroundStyle(hovered && button == .close ? .white : appearance.foreground)
                 .frame(width: WindowChromeCapabilities.buttonWidth, height: height)
-                .background(hovered ? (button == .close ? ChromeBarAppearance.closeHoverFill : ChromeBarAppearance.hoverFill) : .clear)
+                .background(hovered ? (button == .close ? appearance.closeHoverFill : appearance.hoverFill) : .clear)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(button.label(maximized: isMaximized))
@@ -2831,17 +3435,16 @@ private struct CaptionButton: View {
 
 private struct ChromeTitleDragArea: NSViewRepresentable {
     let title: String
+    let titleColor: NSColor
     let onViewReady: (NSView) -> Void
-    let onDragDelta: (CGFloat, CGFloat) -> Void
-    let onDragEnded: () -> Void
+    let onDragEvent: (NSEvent) -> Void
     let onDoubleClick: () -> Void
 
     func makeNSView(context: Context) -> TitleDragNSView {
         let v = TitleDragNSView()
-        v.onDragDelta = onDragDelta
-        v.onDragEnded = onDragEnded
+        v.onDragEvent = onDragEvent
         v.onDoubleClick = onDoubleClick
-        v.title = title
+        v.setTitle(title, color: titleColor)
         DispatchQueue.main.async {
             onViewReady(v)
         }
@@ -2849,20 +3452,19 @@ private struct ChromeTitleDragArea: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: TitleDragNSView, context: Context) {
-        nsView.title = title
-        nsView.onDragDelta = onDragDelta
-        nsView.onDragEnded = onDragEnded
+        nsView.setTitle(title, color: titleColor)
+        nsView.onDragEvent = onDragEvent
         nsView.onDoubleClick = onDoubleClick
         onViewReady(nsView)
     }
 }
 
 private final class TitleDragNSView: NSView {
-    var title: String = "" {
-        didSet { label.stringValue = title }
+    func setTitle(_ title: String, color: NSColor) {
+        if label.stringValue != title { label.stringValue = title }
+        if label.textColor != color { label.textColor = color }
     }
-    var onDragDelta: ((CGFloat, CGFloat) -> Void)?
-    var onDragEnded: (() -> Void)?
+    var onDragEvent: ((NSEvent) -> Void)?
     var onDoubleClick: (() -> Void)?
 
     private let label = NSTextField(labelWithString: "")
@@ -2870,8 +3472,7 @@ private final class TitleDragNSView: NSView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        label.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        label.textColor = NSColor.white.withAlphaComponent(0.76)
+        label.font = NSFont.systemFont(ofSize: 12)
         label.lineBreakMode = .byTruncatingTail
         label.alignment = .center
         label.cell?.truncatesLastVisibleLine = true
@@ -2906,100 +3507,179 @@ private final class TitleDragNSView: NSView {
             onDoubleClick?()
             return
         }
-        var lastPoint = NSEvent.mouseLocation
-        while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
-            switch next.type {
-            case .leftMouseDragged:
-                let current = NSEvent.mouseLocation
-                let dx = current.x - lastPoint.x
-                let dy = current.y - lastPoint.y
-                lastPoint = current
-                if abs(dx) > 0.1 || abs(dy) > 0.1 {
-                    onDragDelta?(dx, dy)
-                }
-            case .leftMouseUp:
-                onDragEnded?()
-                return
-            default:
-                break
-            }
-        }
-        onDragEnded?()
+        onDragEvent?(event)
+    }
+
+    override func mouseDragged(with event: NSEvent) { onDragEvent?(event) }
+    override func mouseUp(with event: NSEvent) { onDragEvent?(event) }
+}
+
+/// Keep only color stops across a Settings relaunch. They can prime the first
+/// paint, but must never count as a successful read of the new window.
+@MainActor
+final class SettingsSidebarTint {
+    private struct Entry {
+        let surface: TitlebarSurface
+        let dark: Bool
+        let time = ContinuousClock.now
+    }
+    private var entries: [Bool: Entry] = [:]
+
+    func remember(_ surface: TitlebarSurface, active: Bool, dark: Bool) {
+        entries[active] = Entry(surface: surface, dark: dark)
+    }
+
+    func recent(active: Bool, dark: Bool) -> TitlebarSurface? {
+        guard let entry = entries[active], entry.dark == dark,
+              entry.time.duration(to: .now) < .seconds(300) else { return nil }
+        return entry.surface
     }
 }
 
 /// Owned by the window metadata. A reused overlay must never inherit a late
 /// sample from a different window or the other side of a focus transition.
 @MainActor
-private final class TitlebarSamples {
+final class TitlebarSamples {
     private struct Request: Equatable {
         let window: CGRect
         let mask: CGRect
         let active: Bool
         let dark: Bool
+        let notch: Bool
         let title: String
         let partiallyCovered: Bool
+        let isSettingsSidebar: Bool
     }
 
     private var focused: TitlebarSurface?
     private var unfocused: TitlebarSurface?
     private var request: Request?
-    private var pending = false
+    private var pending: Task<Void, Never>?
+    private(set) var isSamplingDrop = false
+    typealias ReadSurface = @MainActor (CGWindowID, CGRect, CGRect, Set<CGWindowID>) async -> TitlebarSurface?
+    private let readSurface: ReadSurface
     private var nextCheck: TimeInterval = 0
     private var confirmAfterPaint = false
     private var didCheckPaint = false
+    private var missedReads = 0
+
+    init(readSurface: @escaping ReadSurface = AccessibilityBridge.sampleTitlebarStyle) {
+        self.readSurface = readSurface
+    }
+
+    func interruptCapture() {
+        guard pending != nil else { return }
+        pending?.cancel()
+        pending = nil
+        isSamplingDrop = false
+        nextCheck = 0
+    }
 
     func update(
         view: TrafficLightMaskNSView, windowID: CGWindowID, window: CGRect,
-        mask: CGRect, active: Bool, title: String, moving: Bool
+        bar: NSWindow?, notch: Bool, mask: CGRect, active: Bool, title: String, moving: Bool,
+        sidebar: SettingsSidebarTint? = nil,
+        excluding previewWindows: Set<CGWindowID> = []
     ) {
-        let dark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let current = Request(window: window, mask: mask, active: active, dark: dark,
-                              title: title, partiallyCovered: !view.occludedLocalRects.isEmpty)
-        let previous = active ? focused : unfocused
+        let appearance = bar?.effectiveAppearance ?? view.effectiveAppearance
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let current = Request(window: window, mask: mask, active: active, dark: dark, notch: notch,
+                              title: title, partiallyCovered: !view.occludedLocalRects.isEmpty,
+                              isSettingsSidebar: sidebar != nil)
         let now = ProcessInfo.processInfo.systemUptime
         if request != current || view.samples !== self {
+            interruptCapture()
+            let moved = request?.window.origin != window.origin
+            // Crossing a notched display changes the shell caption, not
+            // the native sidebar. Keep its tint until the new sample arrives.
+            if request?.dark != dark || request?.isSettingsSidebar != current.isSettingsSidebar {
+                focused = nil
+                unfocused = nil
+            }
+            // The same window's other focus state is a better temporary
+            // match than a nearly black caption on a translucent sidebar.
+            let previous = (active ? focused ?? unfocused : unfocused ?? focused)
+                ?? sidebar?.recent(active: active, dark: dark)
             view.samples = self
-            view.applyStyle(previous ?? focused ?? unfocused, dark: dark)
+            let caption = ChromeBarAppearance(dark ? .dark : .light, notch: notch)
+            let fallback = sidebar == nil ? NSColor(caption.fill(active: active)) : NSColor.windowBackgroundColor
+            view.applyStyle(previous, fallback: fallback)
             request = current
             confirmAfterPaint = true
+            missedReads = 0
             // Wait for the toolbar to settle when a good previous color exists.
-            nextCheck = previous == nil ? now : now + 0.2
+            nextCheck = sidebar != nil || moved || previous == nil ? now : now + 0.2
         }
-        guard !moving, !pending, windowID != 0, now >= nextCheck,
-              AccessibilityBridge.hasScreenRecordingPermission() else { return }
-        pending = true
-        Task { @MainActor [weak self, weak view] in
-            let surface = await AccessibilityBridge.sampleTitlebarStyle(
-                windowID: windowID, windowAXFrame: window, mask: mask
-            )
-            guard let self else { return }
-            self.pending = false
+        let dropping = !previewWindows.isEmpty
+        guard !moving || dropping, pending == nil, windowID != 0, dropping || now >= nextCheck else { return }
+        // Avoid replacing an established color with a temporary highlight
+        // around the native buttons. The first sample can still fix a visible
+        // fallback while the pointer is resting over it.
+        let hasMaterial = (active ? focused : unfocused) != nil
+        if !dropping, hasMaterial, let pointer = CGEvent(source: nil)?.location, mask.contains(pointer) {
+            nextCheck = now + 0.5
+            return
+        }
+        isSamplingDrop = dropping
+        pending = Task { @MainActor [weak self, weak view, readSurface] in
+            guard !Task.isCancelled else { return }
+            let surface = await readSurface(windowID, window, mask, previewWindows)
+            // A gesture can end at its starting coordinates. Comparing the
+            // request alone cannot distinguish its old and new captures.
+            guard !Task.isCancelled, let self else { return }
+            self.pending = nil
+            self.isSamplingDrop = false
             guard request == current, let view, view.samples === self else { return }
             let finished = ProcessInfo.processInfo.systemUptime
             guard let surface else {
-                nextCheck = finished + 1.5
+                missedReads += 1
+                // A burst of AX notifications can otherwise use up every
+                // retry before the first live frame has even composited.
+                let retryDelay: TimeInterval = sidebar != nil && missedReads <= 3 ? 0.10 : 1.5
+                if sidebar != nil && active && missedReads == 3 {
+                    let allowed = AccessibilityBridge.hasScreenRecordingPermission()
+                    ShellLogger.log("Settings sidebar window=\(windowID) awaiting color after 3 reads (screen access=\(allowed))")
+                }
+                nextCheck = dropping ? finished : finished + retryDelay
                 return
             }
+            if sidebar != nil && active && missedReads >= 3 {
+                ShellLogger.log("Settings sidebar window=\(windowID) recovered after \(missedReads) missed reads")
+            }
+            missedReads = 0
             if active { focused = surface } else { unfocused = surface }
+            if !current.partiallyCovered { sidebar?.remember(surface, active: active, dark: dark) }
             // Verify the actual composited result after a focus change or move.
             // A translucent sidebar can also change as windows move behind it.
             if !confirmAfterPaint && !didCheckPaint && !current.partiallyCovered {
                 ShellLogger.log("Caption cover check window=\(windowID) center RGB deviation=\(surface.centerError)/255")
                 didCheckPaint = true
             }
-            if confirmAfterPaint {
-                nextCheck = finished + 0.45
-                confirmAfterPaint = false
+            if dropping || confirmAfterPaint {
+                nextCheck = finished + (dropping ? 0.08 : 0.45)
+                // A translucent sidebar can settle after the preview comes
+                // down. Verify that first live read again before backing off.
+                confirmAfterPaint = dropping
+            } else if sidebar != nil {
+                // Wallpaper and windows behind the glass can change even
+                // when the frame and title stay fixed.
+                nextCheck = finished + (active ? 2 : 10)
             } else {
-                nextCheck = surface.isUniform && surface.centerError <= 2 ? .infinity : finished + (active ? 5 : 15)
+                // An app can switch its own appearance without changing its
+                // title, geometry or macOS theme. Recheck stable tints slowly.
+                let stable = surface.isUniform && surface.centerError <= 2
+                nextCheck = finished + (active ? (stable ? 20 : 6) : (stable ? 90 : 30))
             }
-            view.applyStyle(surface, dark: dark)
+            view.applyStyle(surface)
+            if sidebar != nil && !current.partiallyCovered && surface.centerError > 2 {
+                view.needsDisplay = true
+                view.displayIfNeeded()
+            }
         }
     }
 }
 
-private final class TrafficLightMaskNSView: NSView {
+final class TrafficLightMaskNSView: NSView {
     weak var samples: TitlebarSamples?
     // Use the same top-left local coordinates as the AX geometry and mouse hit testing.
     override var isFlipped: Bool { true }
@@ -3008,11 +3688,11 @@ private final class TrafficLightMaskNSView: NSView {
         didSet { if oldValue != occludedLocalRects { needsDisplay = true } }
     }
     private var fill: CGImage?
-    private var fallback: NSColor = .windowBackgroundColor
+    private var fallback: NSColor = .black
     private var lastSurface: TitlebarSurface?
 
-    func applyStyle(_ surface: TitlebarSurface?, dark: Bool) {
-        let color = NSColor(white: dark ? 0.12 : 0.925, alpha: 1)
+    func applyStyle(_ surface: TitlebarSurface?, fallback color: NSColor? = nil) {
+        let color = color ?? fallback
         guard lastSurface != surface || fallback != color else { return }
         lastSurface = surface
         fallback = color
@@ -3023,22 +3703,19 @@ private final class TrafficLightMaskNSView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.clear(dirtyRect)
-        // Blend the outside two points into the live material. The original
-        // four-point padding leaves an opaque rim around every native button.
-        for (inset, alpha): (CGFloat, CGFloat) in [(0, 0.22), (1, 0.55), (2, 1)] {
-            context.saveGState()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: inset), xRadius: 3, yRadius: 3).addClip()
-            context.setAlpha(alpha)
-            if let fill {
-                context.translateBy(x: 0, y: bounds.height)
-                context.scaleBy(x: 1, y: -1)
-                context.draw(fill, in: bounds)
-            } else {
-                context.setFillColor(fallback.cgColor)
-                context.fill(bounds)
-            }
-            context.restoreGState()
+        // The hover highlight can extend past the individual circles. Keep
+        // the entire measured row opaque, including its four-point padding.
+        context.saveGState()
+        NSBezierPath(roundedRect: bounds, xRadius: 2, yRadius: 2).addClip()
+        if let fill {
+            context.translateBy(x: 0, y: bounds.height)
+            context.scaleBy(x: 1, y: -1)
+            context.draw(fill, in: bounds)
+        } else {
+            context.setFillColor(fallback.cgColor)
+            context.fill(bounds)
         }
+        context.restoreGState()
         for rect in occludedLocalRects { context.clear(rect) }
     }
 }

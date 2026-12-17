@@ -2,7 +2,6 @@ import AppKit
 import FileExplorerCore
 import FileExplorerDesign
 import SwiftUI
-import UniformTypeIdentifiers
 import Win11ShellUI
 
 /// Explorer tabs and caption controls share a single 40-point row.
@@ -11,10 +10,8 @@ struct TabBarView: View {
     var onMoveTabToNewWindow: ((ExplorerTab) -> Void)?
 
     @Environment(\.fluentTheme) private var theme
+    @Environment(ExplorerWorkspace.self) private var workspace
     @StateObject private var controls = ExplorerWindowControls()
-    @State private var hoveredTabID: UUID?
-    @State private var draggedTabID: UUID?
-    @State private var isAddButtonHovered = false
     @State private var overMaximize = false
     @State private var overLayouts = false
     @State private var showsLayouts = false
@@ -25,76 +22,39 @@ struct TabBarView: View {
         ZStack(alignment: .bottom) {
             MicaBackground(variant: .micaAlt)
             HStack(alignment: .top, spacing: 0) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .bottom, spacing: 0) {
-                        ForEach(Array(store.tabs.enumerated()), id: \.element.id) { index, tab in
-                            let isActive = tab.id == store.activeTabID
-                            let nextIsActive = index + 1 < store.tabs.count
-                                && store.tabs[index + 1].id == store.activeTabID
-                            let isHovered = hoveredTabID == tab.id
-                            let nextIsHovered = index + 1 < store.tabs.count
-                                && hoveredTabID == store.tabs[index + 1].id
-
-                            TabItemView(
-                                tab: tab,
-                                index: index,
-                                totalCount: store.tabs.count,
-                                isActive: isActive,
-                                isHovered: isHovered,
-                                showTrailingSeparator: !isActive && !isHovered && !nextIsActive && !nextIsHovered && index < store.tabs.count - 1,
-                                iconKind: tabIcon(for: tab),
-                                onSelect: {
-                                    store.selectTab(id: tab.id)
-                                },
-                                onClose: {
-                                    if store.tabs.count == 1 { controls.close() }
-                                    else { store.closeTab(id: tab.id) }
-                                },
-                                onDuplicate: {
-                                    store.duplicateTab(id: tab.id)
-                                },
-                                onCloseOthers: {
-                                    store.closeOtherTabs(keeping: tab.id)
-                                },
-                                onCloseToRight: {
-                                    closeTabsToRight(of: index)
-                                },
-                                onMoveToNewWindow: onMoveTabToNewWindow.map { callback in
-                                    { callback(tab) }
-                                },
-                                onHoverChanged: { hovering in
-                                    hoveredTabID = hovering ? tab.id : (hoveredTabID == tab.id ? nil : hoveredTabID)
-                                }
-                            )
-                            .zIndex(isActive ? 2 : 0)
-                            .onDrag {
-                                draggedTabID = tab.id
-                                return NSItemProvider(object: tab.id.uuidString as NSString)
-                            }
-                            .onDrop(
-                                of: [.text],
-                                delegate: TabReorderDropDelegate(
-                                    targetTabID: tab.id,
-                                    store: store,
-                                    draggedTabID: $draggedTabID
-                                )
-                            )
-                        }
-
-                        addTabButton
-                            .padding(.leading, 8)
-                            .padding(.bottom, 2)
+                if workspace.isSplit {
+                    Button(action: workspace.mergeAll) {
+                        Label("Merge tabs", systemImage: "rectangle.on.rectangle")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(theme.palette.hoverFill, in: RoundedRectangle(cornerRadius: 5))
                     }
-                    .padding(.horizontal, 8)
-                    .frame(height: tabBarHeight, alignment: .bottom)
+                    .buttonStyle(.plain)
+                    .disabled(!workspace.canMergeAll)
+                    .padding(.leading, 8)
+                    .frame(height: tabBarHeight)
+                    .help("Move all tabs into one group")
+                } else {
+                    ExplorerPaneTabs(store: store, onMoveTabToNewWindow: onMoveTabToNewWindow,
+                                     closeWindow: controls.close)
+                        .frame(maxWidth: CGFloat(store.tabs.count) * 240 + 52)
+                        .layoutPriority(1)
                 }
-                .frame(maxWidth: CGFloat(store.tabs.count) * 240 + 52)
-                .frame(height: tabBarHeight)
-                .layoutPriority(1)
 
                 WindowDragArea(controls: controls)
                     .frame(minWidth: 32, maxWidth: .infinity)
                     .frame(height: tabBarHeight)
+                    .overlay {
+                        if workspace.isSplit {
+                            Text(workspace.focused.activeTab.title)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(theme.palette.textPrimary)
+                                .lineLimit(1)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .overlay { ExplorerTabTarget(store: store) }
 
                 HStack(spacing: 0) {
                     ExplorerCaptionButton(action: controls.minimize, kind: .minimize)
@@ -132,6 +92,89 @@ struct TabBarView: View {
                 && controls.window?.styleMask.contains(.fullScreen) == false
         }
     }
+}
+
+/// A group owns its own tab selection and scrolling. Window controls stay in
+/// the shared title row even when several groups are visible.
+struct ExplorerPaneTabs: View {
+    let store: ExplorerStore
+    var onMoveTabToNewWindow: ((ExplorerTab) -> Void)?
+    var closeWindow: (() -> Void)? = nil
+
+    @Environment(ExplorerWorkspace.self) private var workspace
+    @Environment(\.fluentTheme) private var theme
+    @State private var hoveredTabID: UUID?
+    @State private var isAddButtonHovered = false
+
+    var body: some View {
+        GeometryReader { proxy in
+            // Keep + reachable even when the tabs have to scroll horizontally.
+            let available = max(0, proxy.size.width - 52)
+            let count = CGFloat(max(store.tabs.count, 1))
+            let width = workspace.isSplit ? min(240, max(104, (available / count).rounded(.down))) : 240
+            HStack(alignment: .bottom, spacing: 0) {
+                ScrollViewReader { reader in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(alignment: .bottom, spacing: 0) {
+                            ForEach(Array(store.tabs.enumerated()), id: \.element.id) { index, tab in
+                                tabItem(tab, at: index, width: width)
+                                    .id(tab.id)
+                            }
+                        }
+                        .frame(height: 40, alignment: .bottom)
+                    }
+                    .frame(width: min(available, width * count) + 16)
+                    .onChange(of: store.activeTabID, initial: true) { _, id in
+                        reader.scrollTo(id)
+                    }
+                }
+
+                addTabButton
+                    .padding(.bottom, 2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .contentShape(Rectangle())
+                    .overlay { ExplorerTabTarget(store: store) }
+            }
+        }
+        .frame(height: 40)
+        .background(workspace.isSplit ? theme.palette.micaAlt : .clear)
+    }
+
+    private func tabItem(_ tab: ExplorerTab, at index: Int, width: CGFloat) -> some View {
+        let isActive = tab.id == store.activeTabID
+        let isHovered = hoveredTabID == tab.id
+        let nextID = index + 1 < store.tabs.count ? store.tabs[index + 1].id : nil
+        let trailing: CGFloat = nextID == nil ? 8 : 0
+        return TabItemView(
+            store: store,
+            tab: tab,
+            index: index,
+            width: width,
+            isActive: isActive,
+            isHovered: isHovered,
+            showTrailingSeparator: !isActive && !isHovered && nextID != nil
+                && nextID != store.activeTabID && nextID != hoveredTabID,
+            iconKind: tabIcon(for: tab),
+            onClose: {
+                if !workspace.closeTab(tab.id) { closeWindow?() }
+            },
+            onMoveToNewWindow: onMoveTabToNewWindow,
+            onHoverChanged: { hovering in
+                if hovering { hoveredTabID = tab.id }
+                else if hoveredTabID == tab.id { hoveredTabID = nil }
+            }
+        )
+        // Include the upper margin and the outer shoulders in the tab hit
+        // area. AppKit otherwise treats those pixels as a native title drag.
+        .frame(height: 40, alignment: .bottom)
+        .padding(.leading, index == 0 ? 8 : 0)
+        .padding(.trailing, trailing)
+        .overlay {
+            ExplorerTabTarget(store: store, tabID: tab.id,
+                              closeInset: trailing + (width < 145 ? 6 : 12))
+        }
+        .zIndex(isActive ? 2 : 0)
+    }
 
     private func tabIcon(for tab: ExplorerTab) -> FluentIconKind {
         if case .folder(let url) = tab.location, let volume = store.volume(atRoot: url) {
@@ -142,6 +185,7 @@ struct TabBarView: View {
 
     private var addTabButton: some View {
         Button {
+            workspace.focus(store)
             store.newTab(at: .home)
         } label: {
             Image(systemName: "plus")
@@ -158,13 +202,6 @@ struct TabBarView: View {
             isAddButtonHovered = hovering
         }
         .help("New tab (⌘T)")
-    }
-
-    private func closeTabsToRight(of index: Int) {
-        let idsToClose = store.tabs.dropFirst(index + 1).map(\.id)
-        for id in idsToClose.reversed() {
-            store.closeTab(id: id)
-        }
     }
 }
 
@@ -213,21 +250,19 @@ private struct ExplorerCaptionButton: View {
 // MARK: - Individual Tab View
 
 private struct TabItemView: View {
+    let store: ExplorerStore
     let tab: ExplorerTab
     let index: Int
-    let totalCount: Int
+    let width: CGFloat
     let isActive: Bool
     let isHovered: Bool
     let showTrailingSeparator: Bool
     let iconKind: FluentIconKind
-    let onSelect: () -> Void
     let onClose: () -> Void
-    let onDuplicate: () -> Void
-    let onCloseOthers: () -> Void
-    let onCloseToRight: () -> Void
-    let onMoveToNewWindow: (() -> Void)?
+    let onMoveToNewWindow: ((ExplorerTab) -> Void)?
     let onHoverChanged: (Bool) -> Void
 
+    @Environment(ExplorerWorkspace.self) private var workspace
     @Environment(\.fluentTheme) private var theme
     @State private var isCloseHovered = false
 
@@ -238,7 +273,7 @@ private struct TabItemView: View {
         ZStack(alignment: .trailing) {
             tabBackground
                 .overlay(alignment: .center) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: width < 145 ? 4 : 8) {
                         FluentIconView(kind: iconKind, size: 14)
 
                         Text(tab.title)
@@ -253,7 +288,7 @@ private struct TabItemView: View {
                             closeButton
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, width < 145 ? 6 : 12)
                     .padding(.top, isActive ? 2 : 0)
                 }
 
@@ -264,27 +299,67 @@ private struct TabItemView: View {
                     .padding(.vertical, 9)
             }
         }
-        .frame(width: 240, height: 32)
+        .frame(width: width, height: 32)
+        .overlay(alignment: .bottom) {
+            if workspace.isSplit && workspace.focused === store && isActive {
+                Capsule().fill(theme.palette.accentBlue).frame(height: 2).padding(.horizontal, 6)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
         .onTapGesture {
-            onSelect()
+            workspace.focus(store)
+            if !isActive { store.selectTab(id: tab.id) }
         }
-        .onHover { hovering in
-            onHoverChanged(hovering)
-        }
+        .onHover(perform: onHoverChanged)
+        .help(tab.title)
         .contextMenu {
-            Button("Duplicate tab", action: onDuplicate)
+            Button("Duplicate tab") {
+                workspace.focus(store)
+                store.duplicateTab(id: tab.id)
+            }
             if let onMoveToNewWindow {
-                Button("Move tab to new window", action: onMoveToNewWindow)
-                    .disabled(totalCount <= 1)
+                Button("Move tab to new window") {
+                    workspace.focus(store)
+                    onMoveToNewWindow(tab)
+                }
+                .disabled(store.hasPendingOperations || (store.tabs.count == 1 && !workspace.isSplit))
+            }
+            Divider()
+            splitButton("Split left", symbol: "arrow.left", edge: .left)
+            splitButton("Split right", symbol: "arrow.right", edge: .right)
+            splitButton("Split top", symbol: "arrow.up", edge: .top)
+            splitButton("Split bottom", symbol: "arrow.down", edge: .bottom)
+            if workspace.isSplit {
+                Button("Merge tabs") {
+                    workspace.focus(store)
+                    workspace.mergeAll()
+                }
+                .disabled(!workspace.canMergeAll)
             }
             Divider()
             Button("Close tab", action: onClose)
-            Button("Close other tabs", action: onCloseOthers)
-                .disabled(totalCount <= 1)
-            Button("Close tabs to the right", action: onCloseToRight)
-                .disabled(index >= totalCount - 1)
+                .disabled(store.tabs.count == 1 && store.hasPendingOperations)
+            Button("Close other tabs") {
+                workspace.focus(store)
+                store.closeOtherTabs(keeping: tab.id)
+            }
+            .disabled(store.tabs.count <= 1)
+            Button("Close tabs to the right") {
+                workspace.focus(store)
+                for other in store.tabs.dropFirst(index + 1).reversed() {
+                    workspace.closeTab(other.id)
+                }
+            }
+            .disabled(index >= store.tabs.count - 1)
         }
+    }
+
+    private func splitButton(_ title: String, symbol: String, edge: ExplorerDockEdge) -> some View {
+        Button(title, systemImage: symbol) {
+            workspace.moveTab(tab.id, to: store, edge: edge)
+        }
+        .disabled(!workspace.canMoveTab(tab.id, to: store, edge: edge))
     }
 
     @ViewBuilder
@@ -342,35 +417,5 @@ private struct Win11ActiveTabShape: Shape {
         p.addQuadCurve(to: CGPoint(x: w + f, y: h), control: CGPoint(x: w, y: h))
         p.closeSubpath()
         return p
-    }
-}
-
-// MARK: - Tab Reordering Drop Delegate
-
-private struct TabReorderDropDelegate: DropDelegate {
-    let targetTabID: UUID
-    let store: ExplorerStore
-    @Binding var draggedTabID: UUID?
-
-    func dropEntered(info: DropInfo) {
-        guard let draggedID = draggedTabID,
-              draggedID != targetTabID,
-              let fromIndex = store.tabs.firstIndex(where: { $0.id == draggedID }),
-              let toIndex = store.tabs.firstIndex(where: { $0.id == targetTabID }) else {
-            return
-        }
-        let destination = toIndex > fromIndex ? toIndex + 1 : toIndex
-        withAnimation(.easeInOut(duration: 0.14)) {
-            store.moveTab(from: fromIndex, to: destination)
-        }
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        draggedTabID = nil
-        return true
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
     }
 }

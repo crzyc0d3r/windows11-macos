@@ -14,6 +14,7 @@ public struct ContentAreaView: View {
     @State private var marqueeCurrent: CGPoint?
     @State private var isCanvasDropTargeted = false
     @State private var gridColumnCount = 1
+    @State private var listRowCount = 1
     @State private var typeAheadBuffer = ""
     @State private var typeAheadTask: Task<Void, Never>?
 
@@ -45,9 +46,13 @@ public struct ContentAreaView: View {
     private var routedContent: some View {
         switch store.activeTab.location {
         case .home:
-            HomeView(store: store)
+            HomeView(store: store) { isCanvasFocused = true }
         case .thisPC:
-            ThisPCView(store: store)
+            ThisPCView(store: store) { isCanvasFocused = true }
+        case .docker(let location):
+            DockerDriveView(store: store, location: location) { isCanvasFocused = true }
+        case .tailscale:
+            TailscaleView(store: store) { isCanvasFocused = true }
         case .gallery:
             GalleryView(store: store)
         case .network:
@@ -85,20 +90,13 @@ public struct ContentAreaView: View {
                     IconGridViews(
                         store: store,
                         onFocusCanvas: { isCanvasFocused = true },
+                        onListRowCountChange: { listRowCount = $0 },
                         onColumnCountChange: { gridColumnCount = $0 }
                     )
                 }
 
                 if let rect = marqueeRect {
-                    Rectangle()
-                        .fill(theme.palette.accentBlue.opacity(0.18))
-                        .overlay(
-                            Rectangle()
-                                .stroke(theme.palette.accentBlue.opacity(0.85), lineWidth: 1)
-                        )
-                        .frame(width: rect.width, height: rect.height)
-                        .offset(x: rect.minX, y: rect.minY)
-                        .allowsHitTesting(false)
+                    SelectionMarquee(rect: rect)
                 }
 
                 if isCanvasDropTargeted {
@@ -302,7 +300,14 @@ public struct ContentAreaView: View {
             return .ignored
         }
 
-        let items = store.currentItems
+        let location = store.activeTab.location
+        if let directory = location.dockerLocation {
+            return DockerDriveView.handleKeyPress(press, store: store, location: directory)
+        }
+        if location == .tailscale {
+            return TailscaleView.handleKeyPress(press, store: store)
+        }
+        let items = location == .home ? store.homeItems : store.currentItems
         let isShift = press.modifiers.contains(.shift)
         let isCommand = press.modifiers.contains(.command)
 
@@ -338,6 +343,7 @@ public struct ContentAreaView: View {
 
         // Enter / Return: Open primary selection
         if press.key == .return {
+            if store.openSelectedThisPCItem() { return .handled }
             if let primary = store.primarySelectedItem {
                 store.openItem(primary)
                 return .handled
@@ -358,7 +364,7 @@ public struct ContentAreaView: View {
         }
 
         // F2: Begin inline rename
-        if press.characters == String(UnicodeScalar(NSF2FunctionKey)!) {
+        if location.supportsFolderLayout && press.characters == String(UnicodeScalar(NSF2FunctionKey)!) {
             if let primary = store.primarySelectedItem {
                 store.beginInlineRename(for: primary.url)
                 return .handled
@@ -368,22 +374,27 @@ public struct ContentAreaView: View {
 
         // Arrow navigation
         let step: Int? = {
+            let mode = location.supportsFolderLayout ? store.activeTab.viewMode : .details
+            let vertical = mode == .details || mode == .list ? 1 : max(1, gridColumnCount)
+            let horizontal = mode == .list ? max(1, listRowCount) : 1
             switch press.key {
             case .downArrow:
-                return store.activeTab.viewMode == .details ? 1 : max(1, gridColumnCount)
+                return vertical
             case .upArrow:
-                return store.activeTab.viewMode == .details ? -1 : -max(1, gridColumnCount)
+                return -vertical
             case .rightArrow:
-                return 1
+                return horizontal
             case .leftArrow:
-                return -1
+                return -horizontal
             default:
                 return nil
             }
         }()
 
-        if let step, !items.isEmpty {
-            moveSelection(by: step, extending: isShift, in: items)
+        if let step {
+            let urls = store.selectableURLs
+            guard !urls.isEmpty else { return .ignored }
+            moveSelection(by: step, extending: isShift, in: urls)
             return .handled
         }
 
@@ -398,29 +409,29 @@ public struct ContentAreaView: View {
         return .ignored
     }
 
-    private func moveSelection(by delta: Int, extending: Bool, in items: [FileItem]) {
+    private func moveSelection(by delta: Int, extending: Bool, in items: [URL]) {
         let currentIndex: Int
+        let selected = store.activeTab.selectedURLs
         if let anchor = store.activeTab.anchorURL,
-           let idx = items.firstIndex(where: { $0.url == anchor }) {
+           let idx = items.firstIndex(of: anchor) {
             currentIndex = idx
-        } else if let firstSelected = store.selectedItems.first,
-                  let idx = items.firstIndex(where: { $0.url == firstSelected.url }) {
+        } else if let idx = items.firstIndex(where: selected.contains) {
             currentIndex = idx
         } else {
             let initialIndex = delta >= 0 ? 0 : items.count - 1
-            store.selectItem(url: items[initialIndex].url)
+            store.selectItem(url: items[initialIndex])
             return
         }
 
         let targetIndex = min(items.count - 1, max(0, currentIndex + delta))
         let targetItem = items[targetIndex]
         if extending {
-            store.selectRange(to: targetItem.url)
+            store.selectRange(to: targetItem)
             var tab = store.activeTab
-            tab.anchorURL = targetItem.url
+            tab.anchorURL = targetItem
             store.activeTab = tab
         } else {
-            store.selectItem(url: targetItem.url)
+            store.selectItem(url: targetItem)
         }
     }
 

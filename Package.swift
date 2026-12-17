@@ -60,8 +60,12 @@ let package = Package(
             dependencies: ["FileExplorerChrome"]
         ),
         .testTarget(
+            name: "FileExplorerWindowTests",
+            dependencies: ["FileExplorerChrome", "FileExplorerViews", "FileExplorerApp"]
+        ),
+        .testTarget(
             name: "FileExplorerMenuTests",
-            dependencies: ["FileExplorerCore", "FileExplorerInspector"]
+            dependencies: ["FileExplorerCore", "FileExplorerInspector", "FileExplorerViews"]
         )
     ]
 )

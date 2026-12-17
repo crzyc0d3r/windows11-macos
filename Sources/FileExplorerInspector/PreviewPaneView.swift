@@ -65,7 +65,7 @@ public struct PreviewPaneView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(theme.palette.textPrimary)
                     .lineLimit(1)
-                Text("\(item.typeDescription) · \(item.isDirectory && !item.isPackage ? "\(item.childCount ?? 0) items" : InspectorFormatters.formatBytes(item.size))")
+                Text(previewDescription(item))
                     .font(.system(size: 10.5))
                     .foregroundStyle(theme.palette.textSecondary)
                     .lineLimit(1)
@@ -89,6 +89,14 @@ public struct PreviewPaneView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(theme.palette.cardSurface)
+    }
+
+    private func previewDescription(_ item: FileItem) -> String {
+        if item.isHomeReference { return item.typeDescription }
+        let detail = item.isDirectory && !item.isPackage
+            ? "\(item.childCount ?? 0) items"
+            : InspectorFormatters.formatBytes(item.size)
+        return "\(item.typeDescription) · \(detail)"
     }
 
     @ViewBuilder
@@ -283,7 +291,9 @@ public struct PreviewPaneView: View {
                         if let dimensions {
                             InspectorKeyValueRow(label: "Resolution", value: dimensions)
                         }
-                        InspectorKeyValueRow(label: "File size", value: InspectorFormatters.formatBytes(item.size))
+                        if !item.isHomeReference {
+                            InspectorKeyValueRow(label: "File size", value: InspectorFormatters.formatBytes(item.size))
+                        }
                     }
                 }
             }
@@ -307,7 +317,9 @@ public struct PreviewPaneView: View {
                 InspectorSectionCard(title: "Folder") {
                     VStack(alignment: .leading, spacing: 6) {
                         InspectorKeyValueRow(label: "Path", value: item.url.path)
-                        InspectorKeyValueRow(label: "Modified", value: InspectorFormatters.formatDate(item.dateModified))
+                        if !item.isHomeReference {
+                            InspectorKeyValueRow(label: "Modified", value: InspectorFormatters.formatDate(item.dateModified))
+                        }
                     }
                 }
             }
@@ -333,8 +345,12 @@ public struct PreviewPaneView: View {
                 InspectorSectionCard(title: "File Info") {
                     VStack(alignment: .leading, spacing: 6) {
                         InspectorKeyValueRow(label: "Type", value: item.typeDescription)
-                        InspectorKeyValueRow(label: "Size", value: InspectorFormatters.formatDetailedBytes(item.size))
-                        InspectorKeyValueRow(label: "Modified", value: InspectorFormatters.formatDate(item.dateModified))
+                        if item.isHomeReference {
+                            InspectorKeyValueRow(label: "Path", value: item.url.path)
+                        } else {
+                            InspectorKeyValueRow(label: "Size", value: InspectorFormatters.formatDetailedBytes(item.size))
+                            InspectorKeyValueRow(label: "Modified", value: InspectorFormatters.formatDate(item.dateModified))
+                        }
                     }
                 }
             }
@@ -343,7 +359,7 @@ public struct PreviewPaneView: View {
     }
 }
 
-private struct PreviewPayload {
+struct PreviewPayload {
     enum Content {
         case image(NSImage, dimensions: String?)
         case text(String, byteCount: Int, truncated: Bool)
@@ -357,18 +373,17 @@ private struct PreviewPayload {
     let content: Content
 }
 
-private enum PreviewContentLoader {
+enum PreviewContentLoader {
     private static let maxTextBytes = 65_536
 
     @MainActor
     static func load(for item: FileItem, store: ExplorerStore) async -> PreviewPayload {
         let url = item.url
-        let exists = FileManager.default.fileExists(atPath: url.path)
-
-        if !exists || store.snapshotMode {
-            if let snapshotContent = makeSnapshotOrSyntheticPreview(for: item, metadata: await store.loadMetadata(for: url)) {
-                return PreviewPayload(url: url, content: snapshotContent)
-            }
+        if store.snapshotMode {
+            let content = makeSnapshotPreview(for: item, metadata: await store.loadMetadata(for: url))
+            return PreviewPayload(url: url, content: content ?? .fallback)
+        }
+        guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else {
             return PreviewPayload(url: url, content: .fallback)
         }
 
@@ -446,7 +461,7 @@ private enum PreviewContentLoader {
         }
     }
 
-    private static func makeSnapshotOrSyntheticPreview(for item: FileItem, metadata: FileMetadata?) -> PreviewPayload.Content? {
+    private static func makeSnapshotPreview(for item: FileItem, metadata: FileMetadata?) -> PreviewPayload.Content? {
         switch item.kind {
         case .code, .markdown, .json, .text:
             let sample: String

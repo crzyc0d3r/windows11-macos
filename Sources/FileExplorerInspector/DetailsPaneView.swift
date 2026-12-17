@@ -152,7 +152,13 @@ public struct DetailsPaneView: View {
         let selected = store.selectedItems
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                if selected.count == 1, let item = selected.first {
+                if store.activeTab.location == .thisPC {
+                    thisPCContent(store.selectedThisPCItems)
+                } else if let location = store.activeTab.location.dockerLocation {
+                    dockerContent(location)
+                } else if store.activeTab.location == .tailscale {
+                    tailscaleContent
+                } else if selected.count == 1, let item = selected.first {
                     singleItemContent(item: item)
                 } else if selected.count > 1 {
                     multiItemContent(items: selected)
@@ -164,8 +170,12 @@ public struct DetailsPaneView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: selected.count == 1 ? selected.first?.thumbnailKey : nil) {
-            guard selected.count == 1, let item = selected.first else {
-                enrichedInfo = nil
+            enrichedInfo = nil
+            // A marquee crossing a Quick access shortcut must not trigger a
+            // recursive scan of the entire directory tree.
+            guard selected.count == 1, let item = selected.first,
+                  !(store.activeTab.location == .home && item.isDirectory) else {
+                isLoadingMetadata = false
                 return
             }
             isLoadingMetadata = true
@@ -173,6 +183,94 @@ public struct DetailsPaneView: View {
             if !Task.isCancelled {
                 enrichedInfo = loaded
                 isLoadingMetadata = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func thisPCContent(_ selected: [ThisPCItem]) -> some View {
+        // Display the known drive capacity without recursively scanning the volume.
+        let item = selected.count == 1 ? selected.first : nil
+        VStack(spacing: 10) {
+            FluentIconView(kind: FluentIconKind(locationIcon: item?.icon ?? .thisPC), size: 96)
+            Text(item?.title ?? (selected.isEmpty ? "This PC" : "\(selected.count) items selected"))
+                .font(.system(size: 15, weight: .semibold))
+                .multilineTextAlignment(.center)
+            if let item {
+                quickPillButton(title: "Open", systemImage: "arrow.up.right.square") {
+                    store.navigate(to: item.location)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+        InspectorSectionCard(title: item == nil ? "Summary" : "Properties") {
+            VStack(alignment: .leading, spacing: 7) {
+                if let item {
+                    InspectorKeyValueRow(label: "Location", value: item.location.pathString)
+                    if let volume = item.volume {
+                        InspectorKeyValueRow(label: "File system", value: volume.fileSystemFormat)
+                        InspectorKeyValueRow(label: "Capacity", value: InspectorFormatters.formatBytes(volume.totalBytes))
+                        InspectorKeyValueRow(label: "Free space", value: InspectorFormatters.formatBytes(volume.freeBytes))
+                    }
+                } else {
+                    let items = selected.isEmpty ? store.thisPCItems : selected
+                    InspectorKeyValueRow(label: "Folders", value: String(items.filter { $0.section == .folders }.count))
+                    InspectorKeyValueRow(label: "Drives", value: String(items.filter { $0.section == .drives }.count))
+                    let containers = items.filter { $0.section == .docker }.count
+                    if containers > 0 {
+                        InspectorKeyValueRow(label: "Docker containers", value: String(containers))
+                    }
+                    InspectorKeyValueRow(label: "Network locations", value: String(items.filter { $0.section == .network }.count))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func dockerContent(_ location: DockerLocation) -> some View {
+        FluentIconView(kind: .externalDrive, size: 96)
+            .frame(maxWidth: .infinity)
+        Text(store.selectedDockerEntry?.name ?? location.title)
+            .font(.system(size: 15, weight: .semibold))
+            .frame(maxWidth: .infinity)
+        InspectorSectionCard(title: "Docker") {
+            VStack(alignment: .leading, spacing: 7) {
+                if let drive = location.container {
+                    InspectorKeyValueRow(label: "Container", value: drive.name)
+                    InspectorKeyValueRow(label: "ID", value: String(drive.id.prefix(12)))
+                    InspectorKeyValueRow(label: "Location", value: location.path)
+                    InspectorKeyValueRow(label: "Items", value: String(store.docker.itemCount))
+                } else {
+                    InspectorKeyValueRow(label: "Running containers", value: String(store.docker.drives.count))
+                }
+                InspectorKeyValueRow(label: "Access", value: "Container permissions")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tailscaleContent: some View {
+        let peer = store.selectedPeer
+        FluentIconView(kind: peer == nil ? .networkDrive : .thisPC, size: 96)
+            .frame(maxWidth: .infinity)
+        Text(peer?.name ?? "Tailscale")
+            .font(.system(size: 15, weight: .semibold))
+            .frame(maxWidth: .infinity)
+        InspectorSectionCard(title: "Tailscale") {
+            VStack(alignment: .leading, spacing: 7) {
+                if let peer {
+                    InspectorKeyValueRow(label: "Status", value: peer.online ? "Online" : "Offline")
+                    InspectorKeyValueRow(label: "System", value: peer.os)
+                    ForEach(peer.addresses, id: \.self) { address in
+                        InspectorKeyValueRow(label: address.contains(":") ? "IPv6" : "IPv4", value: address)
+                    }
+                    if let dnsName = peer.dnsName {
+                        InspectorKeyValueRow(label: "DNS name", value: dnsName)
+                    }
+                } else {
+                    InspectorKeyValueRow(label: "Machines", value: String(store.tailscale.peers.count))
+                    InspectorKeyValueRow(label: "Online", value: String(store.tailscale.peers.filter(\.online).count))
+                }
             }
         }
     }
@@ -301,8 +399,11 @@ public struct DetailsPaneView: View {
     }
 
     @ViewBuilder
-    private func propertiesCard(for item: FileItem) -> some View {
-        let meta = enrichedInfo?.metadata
+    private func propertiesCard(for reference: FileItem) -> some View {
+        let meta = enrichedInfo?.metadata.item.url == reference.url ? enrichedInfo?.metadata : nil
+        let onHome = store.activeTab.location == .home
+        let item = onHome ? meta?.item ?? reference : reference
+        let hasFileInfo = !item.isHomeReference
         InspectorSectionCard(title: "Properties") {
             VStack(alignment: .leading, spacing: 7) {
                 if item.isDirectory && !item.isPackage {
@@ -318,21 +419,20 @@ public struct DetailsPaneView: View {
                     } else if let count = item.childCount {
                         InspectorKeyValueRow(label: "Contents", value: "\(count) items")
                     }
-                } else {
+                } else if hasFileInfo {
                     InspectorKeyValueRow(
                         label: "Size",
                         value: InspectorFormatters.formatDetailedBytes(item.size)
                     )
                 }
 
-                InspectorKeyValueRow(
-                    label: "Date modified",
-                    value: InspectorFormatters.formatDate(item.dateModified)
-                )
-                InspectorKeyValueRow(
-                    label: "Date created",
-                    value: InspectorFormatters.formatDate(item.dateCreated)
-                )
+                if hasFileInfo {
+                    InspectorKeyValueRow(label: "Date modified", value: InspectorFormatters.formatDate(item.dateModified))
+                    InspectorKeyValueRow(label: "Date created", value: InspectorFormatters.formatDate(item.dateCreated))
+                }
+                if onHome, let recent = store.homeRecents.first(where: { $0.url == item.url }) {
+                    InspectorKeyValueRow(label: "Date accessed", value: InspectorFormatters.formatDate(recent.accessedAt))
+                }
                 InspectorKeyValueRow(
                     label: "Path",
                     value: item.url.path
@@ -382,6 +482,7 @@ public struct DetailsPaneView: View {
     }
 
     private func multiItemContent(items: [FileItem]) -> some View {
+        let onHome = store.activeTab.location == .home
         let totalBytes = items.filter { !$0.isDirectory || $0.isPackage }.reduce(Int64(0)) { $0 + $1.size }
         let folderCount = items.filter { $0.isDirectory && !$0.isPackage }.count
         let fileCount = items.count - folderCount
@@ -414,9 +515,11 @@ public struct DetailsPaneView: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(theme.palette.textPrimary)
 
-                Text("Total size: \(InspectorFormatters.formatBytes(totalBytes))")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(theme.palette.textSecondary)
+                if !onHome {
+                    Text("Total size: \(InspectorFormatters.formatBytes(totalBytes))")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(theme.palette.textSecondary)
+                }
             }
 
             HStack(spacing: 8) {
@@ -426,8 +529,10 @@ public struct DetailsPaneView: View {
                 quickPillButton(title: "ZIP", systemImage: "doc.zipper") {
                     store.zipSelectedItems()
                 }
-                quickPillButton(title: "Delete", systemImage: "trash") {
-                    store.deleteSelectedItems()
+                if store.canModifySelection {
+                    quickPillButton(title: "Delete", systemImage: "trash") {
+                        store.deleteSelectedItems()
+                    }
                 }
             }
 
@@ -443,11 +548,11 @@ public struct DetailsPaneView: View {
                     if folderCount > 0 {
                         InspectorKeyValueRow(label: "Folders", value: "\(folderCount)")
                     }
-                    InspectorKeyValueRow(
-                        label: "Total size",
-                        value: InspectorFormatters.formatDetailedBytes(totalBytes)
-                    )
-                    if let latest = items.map(\.dateModified).max() {
+                    if !onHome, let latest = items.map(\.dateModified).max() {
+                        InspectorKeyValueRow(
+                            label: "Total size",
+                            value: InspectorFormatters.formatDetailedBytes(totalBytes)
+                        )
                         InspectorKeyValueRow(
                             label: "Latest change",
                             value: InspectorFormatters.formatDate(latest)
@@ -461,9 +566,10 @@ public struct DetailsPaneView: View {
 
     private func noSelectionContent() -> some View {
         let location = store.activeTab.location
-        let folderCount = store.currentItems.filter { $0.isDirectory && !$0.isPackage }.count
-        let fileCount = store.currentItems.count - folderCount
-        let totalVisibleBytes = store.currentItems.filter { !$0.isDirectory || $0.isPackage }.reduce(Int64(0)) { $0 + $1.size }
+        let items = location == .home ? store.homeItems : store.currentItems
+        let folderCount = items.filter { $0.isDirectory && !$0.isPackage }.count
+        let fileCount = items.count - folderCount
+        let totalVisibleBytes = items.filter { !$0.isDirectory || $0.isPackage }.reduce(Int64(0)) { $0 + $1.size }
         let matchedVolume = matchingVolume(for: location)
 
         return VStack(spacing: 14) {
@@ -479,7 +585,7 @@ public struct DetailsPaneView: View {
                     .foregroundStyle(theme.palette.textPrimary)
                     .multilineTextAlignment(.center)
 
-                Text("\(store.currentItems.count) \(store.currentItems.count == 1 ? "item" : "items")")
+                Text("\(items.count) \(items.count == 1 ? "item" : "items")")
                     .font(.system(size: 12.5))
                     .foregroundStyle(theme.palette.textSecondary)
             }
@@ -491,7 +597,7 @@ public struct DetailsPaneView: View {
                 VStack(alignment: .leading, spacing: 7) {
                     InspectorKeyValueRow(label: "Location", value: location.pathString)
                     InspectorKeyValueRow(label: "Items", value: "\(fileCount) files, \(folderCount) folders")
-                    if totalVisibleBytes > 0 {
+                    if location != .home && totalVisibleBytes > 0 {
                         InspectorKeyValueRow(
                             label: "Visible size",
                             value: InspectorFormatters.formatBytes(totalVisibleBytes)

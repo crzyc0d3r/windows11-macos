@@ -16,6 +16,11 @@ public struct AXWindowInfo: @unchecked Sendable {
     public let isMinimized: Bool
     public let isFullScreen: Bool
     public let element: AXUIElement
+
+    func withFrame(_ frame: CGRect) -> AXWindowInfo {
+        AXWindowInfo(pid: pid, windowID: windowID, title: title, axFrame: frame,
+                     isMinimized: isMinimized, isFullScreen: isFullScreen, element: element)
+    }
 }
 
 public struct MirroredMenuItem: @unchecked Sendable {
@@ -26,13 +31,6 @@ public struct MirroredMenuItem: @unchecked Sendable {
     public let keyEquivalent: String?
     public let element: AXUIElement
     public let children: [MirroredMenuItem]
-}
-
-public struct OnScreenWindowSnapshot: Sendable {
-    public let windowID: CGWindowID
-    public let pid: pid_t
-    public let ownerName: String
-    public let axBounds: CGRect
 }
 
 @MainActor
@@ -70,14 +68,14 @@ public enum AccessibilityBridge {
         } ?? NSScreen.main ?? NSScreen.screens.first
     }
 
-    public static func focusedWindow(for pid: pid_t) -> AXWindowInfo? {
+    public static func focusedWindow(for pid: pid_t, fallbackToFirstVisible: Bool = true) -> AXWindowInfo? {
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.25)
 
         var focusedRef: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRef)
         guard err == .success, let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
-            return standardWindows(for: pid).first { !$0.isMinimized }
+            return fallbackToFirstVisible ? standardWindows(for: pid).first { !$0.isMinimized } : nil
         }
         let winEl = focusedRef as! AXUIElement
         return windowInfo(for: winEl, pid: pid)
@@ -117,7 +115,10 @@ public enum AccessibilityBridge {
             }
         }
 
-        guard let axRect = rectAttribute(element) else {
+        // A minimized window can lose its position while it is in the Dock.
+        // Keep its AX element available for taskbar restore in that case.
+        let isMinimized = boolAttribute(element, kAXMinimizedAttribute) ?? false
+        guard let axRect = rectAttribute(element) ?? (isMinimized ? .zero : nil) else {
             return nil
         }
 
@@ -134,8 +135,12 @@ public enum AccessibilityBridge {
         _ = _AXUIElementGetWindow(element, &wid)
 
         let title = stringAttribute(element, kAXTitleAttribute) ?? ""
-        let isMinimized = boolAttribute(element, kAXMinimizedAttribute) ?? false
         let isFullScreen = boolAttribute(element, "AXFullScreen") ?? false
+        if wid == 0, !isMinimized {
+            wid = WindowOverlayLifecycle.matchingWindowID(
+                pid: pid, axFrame: axRect, snapshots: onScreenNormalWindows()
+            ) ?? kCGNullWindowID
+        }
 
         let effectiveFrame: CGRect
         if !isMinimized,
@@ -179,13 +184,21 @@ public enum AccessibilityBridge {
         AXUIElementSetAttributeValue(info.element, kAXMainAttribute as CFString, kCFBooleanTrue)
     }
 
-    public static func setMinimized(_ element: AXUIElement, minimized: Bool) {
+    @discardableResult
+    public static func setMinimized(_ element: AXUIElement, minimized: Bool) -> Bool {
         AXUIElementSetMessagingTimeout(element, 0.25)
-        AXUIElementSetAttributeValue(
+        let result = AXUIElementSetAttributeValue(
             element,
             kAXMinimizedAttribute as CFString,
             minimized ? kCFBooleanTrue : kCFBooleanFalse
         )
+        if result == .success { return true }
+        // Some apps expose an actionable button but no writable AXMinimized.
+        // Never retry an ambiguous timeout or press a button to restore.
+        guard minimized, result == .attributeUnsupported || result == .notImplemented || result == .illegalArgument,
+              let chrome = windowChrome(for: element), chrome.capabilities.allowsMinimize,
+              let button = chrome.minimizeButton else { return false }
+        return performPress(button)
     }
 
     public static func setFrame(_ element: AXUIElement, axFrame: CGRect) {
@@ -241,8 +254,22 @@ public enum AccessibilityBridge {
         }
     }
 
+    // Called serially off the event tap. Only pulling a maximized window down
+    // requests a size change. Let the app decide the size it actually accepts.
+    nonisolated static func moveDuringDrag(_ win: AXWindowInfo, target: CGRect, restore: Bool) -> CGRect? {
+        if restore {
+            var size = target.size
+            if let value = AXValueCreate(.cgSize, &size) {
+                AXUIElementSetMessagingTimeout(win.element, 0.08)
+                AXUIElementSetAttributeValue(win.element, kAXSizeAttribute as CFString, value)
+            }
+        }
+        setPosition(win.element, origin: target.origin, timeout: 0.04)
+        return liveWindowBounds(windowID: win.windowID, visibleOwner: win.pid)
+    }
+
     @discardableResult
-    public static func setPosition(_ element: AXUIElement, origin: CGPoint, timeout: Float = 0.25) -> Bool {
+    nonisolated public static func setPosition(_ element: AXUIElement, origin: CGPoint, timeout: Float = 0.25) -> Bool {
         AXUIElementSetMessagingTimeout(element, timeout)
         var pos = origin
         guard let posVal = AXValueCreate(.cgPoint, &pos) else {
@@ -425,7 +452,9 @@ public enum AccessibilityBridge {
         return results
     }
 
-    public static func liveWindowBounds(windowID: CGWindowID) -> CGRect? {
+    /// Including a specific window also returns off-screen and closing windows.
+    /// Callers rendering an overlay need the onscreen flag and a matching owner.
+    nonisolated public static func liveWindowBounds(windowID: CGWindowID, visibleOwner: pid_t? = nil) -> CGRect? {
         guard windowID != 0,
               let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
               let first = list.first,
@@ -433,15 +462,13 @@ public enum AccessibilityBridge {
         else {
             return nil
         }
+        if let visibleOwner {
+            guard first[kCGWindowIsOnscreen as String] as? Bool == true,
+                  first[kCGWindowNumber as String] as? UInt32 == windowID,
+                  first[kCGWindowOwnerPID as String] as? Int32 == visibleOwner,
+                  (first[kCGWindowAlpha as String] as? Double ?? 1) > 0.05 else { return nil }
+        }
         return CGRect(dictionaryRepresentation: boundsDict as CFDictionary)
-    }
-
-    public enum TitlebarHitResult: Equatable, Sendable {
-        case trafficLight
-        case interactiveControl
-        case nativeTitlebarDragSurface
-        case ambiguousContainer
-        case unknown
     }
 
     private static let confirmedBareStopRoles: Set<String> = [
@@ -454,9 +481,12 @@ public enum AccessibilityBridge {
 
     /// Fast AX hit-test used by `CGEventTap` to distinguish interactive titlebar controls
     /// from native traffic lights, bare OS titlebar drag regions, and ambiguous nested containers.
-    public static func classifyTitlebarHit(atAXPoint axPoint: CGPoint, pid: pid_t) -> TitlebarHitResult {
+    static func classifyTitlebarHit(atAXPoint axPoint: CGPoint, pid: pid_t) -> NativeTitlebar.Hit {
+        // This runs in the session tap on a narrow strip of the native toolbar.
+        // A slow or missing AX tree must not stall unrelated pointer input.
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(25))
         let appEl = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appEl, 0.04)
+        AXUIElementSetMessagingTimeout(appEl, 0.012)
 
         var hitElement: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(appEl, Float(axPoint.x), Float(axPoint.y), &hitElement)
@@ -468,14 +498,19 @@ public enum AccessibilityBridge {
         var current: AXUIElement? = startEl
         for _ in 0..<6 {
             guard let el = current else { break }
-            AXUIElementSetMessagingTimeout(el, 0.03)
-            let role = stringAttribute(el, kAXRoleAttribute)
-            if role == (kAXMenuBarRole as String) {
-                return .unknown
-            }
-            let subrole = stringAttribute(el, kAXSubroleAttribute)
+            guard ContinuousClock.now < deadline else { return .unknown }
+            AXUIElementSetMessagingTimeout(el, 0.006)
+            let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXParentAttribute]
+            var response: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(el, attributes as CFArray, [], &response) == .success,
+                  let values = response as? [AnyObject], values.count == 3 else { return .unknown }
+            let role = values[0] as? String
+            if role == kAXMenuBarRole { return .unknown }
+            let subrole = values[1] as? String
             var actionsRef: CFArray?
-            AXUIElementCopyActionNames(el, &actionsRef)
+            if !confirmedBareStopRoles.contains(role ?? "") {
+                AXUIElementCopyActionNames(el, &actionsRef)
+            }
             let actions = (actionsRef as? [String]) ?? []
 
             switch WindowChromeGeometry.classifyTitlebarElement(role: role, subrole: subrole, actions: actions) {
@@ -491,14 +526,7 @@ public enum AccessibilityBridge {
                 }
             }
 
-            var parentRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success,
-               let parentRef,
-               CFGetTypeID(parentRef) == AXUIElementGetTypeID() {
-                current = (parentRef as! AXUIElement)
-            } else {
-                current = nil
-            }
+            current = CFGetTypeID(values[2]) == AXUIElementGetTypeID() ? (values[2] as! AXUIElement) : nil
         }
 
         return sawAmbiguousContainer ? .ambiguousContainer : .nativeTitlebarDragSurface
@@ -515,67 +543,122 @@ public enum AccessibilityBridge {
         windowChrome(for: windowElement)?.mask?.relativeRect
     }
 
+    /// ScreenCaptureKit can discard a completion during an app launch. Its
+    /// async importer then waits indefinitely. End the read on cancellation
+    /// or timeout and discard any late reply without retaining the overlay.
+    static func titlebarRead<Value: Sendable>(
+        timeout: Duration = .milliseconds(250),
+        start: (@escaping @Sendable (Value?) -> Void) -> Void
+    ) async -> Value? {
+        guard !Task.isCancelled else { return nil }
+        let (results, reply) = AsyncStream<Value>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let deadline = Task {
+            try? await Task.sleep(for: timeout)
+            reply.finish()
+        }
+        defer { deadline.cancel(); reply.finish() }
+        start { value in
+            if let value { reply.yield(value) }
+            reply.finish()
+        }
+        var iterator = results.makeAsyncIterator()
+        return await iterator.next()
+    }
+
     static func sampleTitlebarStyle(
-        windowID: CGWindowID, windowAXFrame: CGRect, mask: CGRect
+        windowID: CGWindowID, windowAXFrame: CGRect, mask: CGRect,
+        excluding previewWindows: Set<CGWindowID> = []
     ) async -> TitlebarSurface? {
         guard windowID != 0, hasScreenRecordingPermission(),
-              let patch = TitlebarSurface.sampleRect(window: windowAXFrame, mask: mask),
-              let above = CGWindowListCopyWindowInfo(
-                  [.optionOnScreenAboveWindow, .excludeDesktopElements], windowID
-              ) as? [[String: Any]] else { return nil }
+              let patch = TitlebarSurface.sampleRect(window: windowAXFrame, mask: mask) else { return nil }
 
-        // Never substitute a standalone window render for the glass visible on
-        // the desktop. Only read exposed portions of the ring around our panel.
-        let blocked = above.compactMap { item -> CGRect? in
-            guard item[kCGWindowOwnerPID as String] as? pid_t != getpid(),
-                  let alpha = item[kCGWindowAlpha as String] as? Double, alpha > 0.05,
-                  let bounds = item[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  rect.intersects(patch) else { return nil }
-            return rect
-        }
-        guard !blocked.contains(where: { $0.contains(patch) }) else { return nil }
-        do {
-            let image: CGImage
-            // A software dimmer sits above the toolbar and its matched patch.
-            // Exclude it from the sample so the tint is applied exactly once.
-            let dimmers = DisplayDimmingController.activeWindowIDs(intersectingAX: patch)
-            if #available(macOS 26, *), dimmers.isEmpty {
-                let config = SCScreenshotConfiguration()
-                config.showsCursor = false
-                config.displayIntent = .local
-                config.dynamicRange = .sdr
-                let result = try await SCScreenshotManager.captureScreenshot(rect: patch, configuration: config)
-                guard let sdr = result.sdrImage else { return nil }
-                image = sdr
-            } else if #available(macOS 15.2, *), dimmers.isEmpty {
-                image = try await SCScreenshotManager.captureImage(in: patch)
-            } else {
-                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-                guard let display = content.displays.first(where: { $0.frame.contains(patch) }) else { return nil }
-                let filter = SCContentFilter(
-                    display: display, excludingWindows: content.windows.filter { dimmers.contains($0.windowID) }
-                )
-                let config = SCStreamConfiguration()
-                config.sourceRect = patch.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
-                let scale = CGFloat(filter.pointPixelScale)
-                config.width = Int((patch.width * scale).rounded())
-                config.height = Int((patch.height * scale).rounded())
-                config.showsCursor = false
-                image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        // Another window can enter the sampling ring while ScreenCaptureKit
+        // is running. Reject pixels covered at either end of the capture.
+        let primaryHeight = primaryScreenHeight()
+        let displayFrame = NSScreen.screens.lazy.map {
+            WindowChromeGeometry.cocoaRectToAX($0.frame, primaryScreenHeight: primaryHeight)
+        }.first { $0.contains(patch) }
+        let capture = TitlebarSurface.captureRect(window: windowAXFrame, ring: patch, display: displayFrame)
+        func occlusions() -> (blocked: [CGRect], overlays: Set<CGWindowID>)? {
+            guard let above = CGWindowListCopyWindowInfo(
+                [.optionOnScreenAboveWindow, .excludeDesktopElements], windowID
+            ) as? [[String: Any]] else { return nil }
+            var overlays: Set<CGWindowID> = []
+            let blocked = above.compactMap { item -> CGRect? in
+                guard item[kCGWindowOwnerPID as String] as? pid_t != getpid(),
+                      let alpha = item[kCGWindowAlpha as String] as? Double, alpha > 0.05,
+                      let bounds = item[kCGWindowBounds as String] as? [String: Any],
+                      let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                      rect.intersects(patch) else { return nil }
+                if let level = item[kCGWindowLayer as String] as? Int,
+                   let id = item[kCGWindowNumber as String] as? CGWindowID,
+                   TitlebarSurface.isDisplayOverlay(layer: level) {
+                    overlays.insert(id)
+                    return nil
+                }
+                // A native button backing entirely under the opaque cover
+                // cannot affect the ring. Keep the painted center measurable.
+                return mask.contains(rect) ? nil : rect
             }
-            guard !Task.isCancelled, let bounds = liveWindowBounds(windowID: windowID),
-                  abs(bounds.minX - windowAXFrame.minX) < 1, abs(bounds.minY - windowAXFrame.minY) < 1,
-                  let surface = TitlebarSurface(image: image, sampleRect: patch, mask: mask, excluding: blocked)
-            else { return nil }
-            if !screenCaptureLiveVerified {
-                screenCaptureLiveVerified = true
-                ShellLogger.log("ScreenCaptureKit composited titlebar sample verified (\(image.width)x\(image.height))")
-            }
-            return surface
-        } catch {
-            return nil
+            return blocked.contains(where: { $0.contains(patch) }) ? nil : (blocked, overlays)
         }
+        guard let before = occlusions() else { return nil }
+        let image: CGImage?
+        // Isolate the material beneath software dimmers and annotation
+        // overlays. Both will composite over our matching fill as well.
+        let excluded = DisplayDimmingController.activeWindowIDs(intersectingAX: patch)
+            .union(before.overlays).union(previewWindows)
+        if #available(macOS 26, *), excluded.isEmpty {
+            let config = SCScreenshotConfiguration()
+            config.showsCursor = false
+            config.displayIntent = .local
+            config.dynamicRange = .sdr
+            image = await titlebarRead { reply in
+                SCScreenshotManager.captureScreenshot(rect: capture, configuration: config) { result, _ in
+                    reply(result?.sdrImage)
+                }
+            }
+        } else if #available(macOS 15.2, *), excluded.isEmpty {
+            image = await titlebarRead { reply in
+                SCScreenshotManager.captureImage(in: capture) { result, _ in reply(result) }
+            }
+        } else {
+            let content: SCShareableContent? = await titlebarRead { reply in
+                SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { list, _ in
+                    reply(list)
+                }
+            }
+            guard let content, !Task.isCancelled,
+                  let display = content.displays.first(where: { $0.frame.contains(capture) }) else { return nil }
+            let omitted = content.windows.filter { excluded.contains($0.windowID) }
+            // A just-presented preview may not yet appear in the shareable
+            // list. Retry after dismissal instead of sampling its old tint.
+            guard previewWindows.isSubset(of: omitted.map(\.windowID)) else { return nil }
+            let filter = SCContentFilter(display: display, excludingWindows: omitted)
+            let config = SCStreamConfiguration()
+            config.sourceRect = capture.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
+            let scale = CGFloat(filter.pointPixelScale)
+            config.width = Int((capture.width * scale).rounded())
+            config.height = Int((capture.height * scale).rounded())
+            config.showsCursor = false
+            image = await titlebarRead { reply in
+                SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { result, _ in
+                    reply(result)
+                }
+            }
+        }
+        guard let image, !Task.isCancelled, let bounds = liveWindowBounds(windowID: windowID),
+              abs(bounds.minX - windowAXFrame.minX) < 1, abs(bounds.minY - windowAXFrame.minY) < 1,
+              abs(bounds.width - windowAXFrame.width) < 1, abs(bounds.height - windowAXFrame.height) < 1,
+              let after = occlusions(), after.overlays == before.overlays,
+              let surface = TitlebarSurface(capture: image, captureRect: capture, ring: patch, mask: mask,
+                                            excluding: before.blocked + after.blocked)
+        else { return nil }
+        if !screenCaptureLiveVerified {
+            screenCaptureLiveVerified = true
+            ShellLogger.log("ScreenCaptureKit composited titlebar sample verified (\(image.width)x\(image.height))")
+        }
+        return surface
     }
 
     // MARK: - Live Window Thumbnail & Snapshot (ScreenCaptureKit)

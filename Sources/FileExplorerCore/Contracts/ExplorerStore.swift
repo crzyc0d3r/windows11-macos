@@ -3,13 +3,48 @@ import CoreGraphics
 import Foundation
 import Observation
 
+/// Split panes have independent listings and search tasks. Their settings, file
+/// history, and clipboard still belong to the same Explorer window.
+@MainActor
+@Observable
+private final class ExplorerWindowState {
+    var settings: ExplorerSettings
+    var clipboardPayload: ClipboardPayload?
+    var dockerClipboard: (source: DockerLocation, operation: ClipboardOperation, changeCount: Int)?
+    var pinnedFolders: [PinnedFolder] = []
+    var favoriteFiles: [FileItem] = []
+    var recentFiles: [RecentFileEntry] = []
+    var trashOrigins: [String: String] = [:]
+    let undoManager = UndoHistoryManager()
+    var canUndo = false
+    var canRedo = false
+    var undoDescription: String?
+    var redoDescription: String?
+
+    init(settings: ExplorerSettings) {
+        self.settings = settings
+    }
+}
+
 @MainActor
 @Observable
 public final class ExplorerStore {
     // MARK: - Public Observable State
 
+    package let paneID = UUID()
+    @ObservationIgnored package internal(set) weak var workspace: ExplorerWorkspace?
+    private var shared: ExplorerWindowState
     public var tabs: [ExplorerTab]
-    public var activeTabID: UUID
+    public var activeTabID: UUID {
+        didSet {
+            if activeTabID != oldValue {
+                selectedPeerID = nil
+                pendingDockerPaste = []
+                docker.selectedEntry = nil
+                docker.requestedAction = nil
+            }
+        }
+    }
 
     public var activeTab: ExplorerTab {
         get {
@@ -25,20 +60,47 @@ public final class ExplorerStore {
     public var currentItems: [FileItem] = []
     public var groupedSections: [ExplorerSection] = []
     public var volumes: [VolumeInfo] = []
+    package internal(set) var docker: DockerBrowser
+    package var pendingDockerPaste: [URL] = []
+    package internal(set) var tailscale: TailscaleBrowser
+    package var selectedPeerID: String?
+    package internal(set) var connectingPeerID: String?
     public var cloudLocations: [VolumeInfo] = []
-    public var pinnedFolders: [PinnedFolder] = []
-    public var favoriteFiles: [FileItem] = []
-    public var recentFiles: [RecentFileEntry] = []
+    public var pinnedFolders: [PinnedFolder] {
+        get { shared.pinnedFolders }
+        set { shared.pinnedFolders = newValue }
+    }
+    public var favoriteFiles: [FileItem] {
+        get { shared.favoriteFiles }
+        set { shared.favoriteFiles = newValue }
+    }
+    public var recentFiles: [RecentFileEntry] {
+        get { shared.recentFiles }
+        set { shared.recentFiles = newValue }
+    }
     public var sidebarTreeNodes: [SidebarTreeNode] = []
 
-    public var clipboardPayload: ClipboardPayload?
+    public var clipboardPayload: ClipboardPayload? {
+        get { shared.clipboardPayload }
+        set { shared.clipboardPayload = newValue }
+    }
     public var activeOperations: [FileOperationProgress] = []
     public var pendingConflict: ConflictRequest?
-    public var settings: ExplorerSettings
+    public var settings: ExplorerSettings {
+        get { shared.settings }
+        set {
+            let refreshListings = shared.settings.showHiddenFiles != newValue.showHiddenFiles
+            shared.settings = newValue
+            if refreshListings {
+                for pane in workspace?.stores ?? [self] { pane.triggerRefresh() }
+            }
+        }
+    }
 
     public var contextMenuTarget: ContextMenuTarget?
     public private(set) var contextMenuPoint: CGPoint?
     public var propertiesTargetURL: URL?
+    package var compressionRequest: CompressionRequest?
     public var inlineRenamingURL: URL?
     public var isEditingPath: Bool = false
     public var activeSearchText: String = ""
@@ -49,38 +111,67 @@ public final class ExplorerStore {
     public var isSettingsOpen: Bool = false
     public var snapshotMode: Bool
 
-    public var canUndo: Bool = false
-    public var canRedo: Bool = false
-    public var undoDescription: String?
-    public var redoDescription: String?
+    public var canUndo: Bool {
+        get { shared.canUndo }
+        set { shared.canUndo = newValue }
+    }
+    public var canRedo: Bool {
+        get { shared.canRedo }
+        set { shared.canRedo = newValue }
+    }
+    public var undoDescription: String? {
+        get { shared.undoDescription }
+        set { shared.undoDescription = newValue }
+    }
+    public var redoDescription: String? {
+        get { shared.redoDescription }
+        set { shared.redoDescription = newValue }
+    }
     public var trashItemCount: Int = 0
 
     // MARK: - Services (Private)
 
     private let fileSystemService = FileSystemService()
     private let operationsEngine = FileOperationsEngine()
-    private let undoManager = UndoHistoryManager()
+    private var undoManager: UndoHistoryManager { shared.undoManager }
     private let searchService = SearchService()
     private let metadataService = MetadataService()
-    private let clipboardManager: ClipboardManager
-    private let persistenceService: PersistenceService
+    private var clipboardManager: ClipboardManager
+    private var persistenceService: PersistenceService
     private let directoryWatcher = DirectoryWatcher()
 
-    private var trashOrigins: [String: String] = [:]
+    private var trashOrigins: [String: String] {
+        get { shared.trashOrigins }
+        set { shared.trashOrigins = newValue }
+    }
     private var listingTask: Task<Void, Never>?
     private var operationTasks: [UUID: Task<Void, Never>] = [:]
     private var conflictContinuation: CheckedContinuation<(ConflictResolution, Bool), Never>?
 
     // MARK: - Computed Helpers
 
+    package var hasPendingOperations: Bool {
+        !activeOperations.isEmpty || !operationTasks.isEmpty || pendingConflict != nil || conflictContinuation != nil
+            || docker.isBusy || connectingPeerID != nil
+    }
+
+    private var selectableFiles: [FileItem] {
+        switch activeTab.location {
+        case .thisPC, .docker, .tailscale: []
+        case .home: homeItems
+        default: currentItems
+        }
+    }
+
     public var selectedItems: [FileItem] {
         let selected = activeTab.selectedURLs
-        return currentItems.filter { selected.contains($0.url) }
+        guard !selected.isEmpty else { return [] }
+        return selectableFiles.filter { selected.contains($0.url) }
     }
 
     public var primarySelectedItem: FileItem? {
-        if let anchor = activeTab.anchorURL,
-           let item = currentItems.first(where: { $0.url == anchor && activeTab.selectedURLs.contains(anchor) }) {
+        if let anchor = activeTab.anchorURL, activeTab.selectedURLs.contains(anchor),
+           let item = selectableFiles.first(where: { $0.url == anchor }) {
             return item
         }
         return selectedItems.first
@@ -99,19 +190,23 @@ public final class ExplorerStore {
     public init(
         settings: ExplorerSettings = .default,
         snapshotMode: Bool = false,
-        restoreSessionOnce: Bool = false
+        restoreSessionOnce: Bool = false,
+        newWindowTab: ExplorerTab? = nil
     ) {
         let persistence = PersistenceService()
         self.persistenceService = persistence
         self.clipboardManager = ClipboardManager(pasteboard: .general)
         self.snapshotMode = snapshotMode
+        self.docker = DockerBrowser(client: snapshotMode ? nil : DockerClient())
+        self.tailscale = TailscaleBrowser(client: snapshotMode ? nil : TailscaleClient())
 
         if snapshotMode {
             let initialLocation: ExplorerLocation = settings.launchTarget == .thisPC ? .thisPC : .home
-            let initialTab = ExplorerTab(location: initialLocation)
+            let initialTab = newWindowTab ?? ExplorerTab(location: initialLocation)
             self.tabs = [initialTab]
             self.activeTabID = initialTab.id
-            self.settings = settings
+            self.shared = ExplorerWindowState(settings: settings)
+            activeSearchText = initialTab.searchQuery
             loadSnapshotFixtures()
             return
         }
@@ -122,9 +217,14 @@ public final class ExplorerStore {
         } else {
             resolvedSettings = settings
         }
-        self.settings = resolvedSettings
+        self.shared = ExplorerWindowState(settings: resolvedSettings)
 
-        if restoreSessionOnce || resolvedSettings.launchTarget == .lastSession,
+        // A second window opened during this session must not restore the
+        // first window's tabs and duplicate their IDs in the drag session.
+        if let newWindowTab {
+            self.tabs = [newWindowTab]
+            self.activeTabID = newWindowTab.id
+        } else if restoreSessionOnce || resolvedSettings.launchTarget == .lastSession,
            let savedSession = persistence.loadSession(),
            !savedSession.tabs.isEmpty {
             self.tabs = savedSession.tabs
@@ -152,9 +252,11 @@ public final class ExplorerStore {
         self.persistenceService = persistence
         self.clipboardManager = ClipboardManager(pasteboard: pasteboard ?? .general)
         self.snapshotMode = false
+        self.docker = DockerBrowser()
+        self.tailscale = TailscaleBrowser()
 
         let resolvedSettings = settings ?? persistence.loadSettings() ?? .default
-        self.settings = resolvedSettings
+        self.shared = ExplorerWindowState(settings: resolvedSettings)
 
         if resolvedSettings.launchTarget == .lastSession,
            let savedSession = persistence.loadSession(),
@@ -177,6 +279,43 @@ public final class ExplorerStore {
 
     public static func makeSnapshotPreviewStore() -> ExplorerStore {
         ExplorerStore(settings: .default, snapshotMode: true)
+    }
+
+    /// A docked pane must never reload the last session or use a different
+    /// pasteboard. It gets its own watcher and starts in exactly the moved tab.
+    init(docking tab: ExplorerTab, from source: ExplorerStore) {
+        shared = source.shared
+        persistenceService = source.persistenceService
+        clipboardManager = source.clipboardManager
+        snapshotMode = source.snapshotMode
+        docker = DockerBrowser(client: source.snapshotMode ? nil : DockerClient())
+        tailscale = TailscaleBrowser(client: source.snapshotMode ? nil : TailscaleClient())
+        tabs = [tab]
+        activeTabID = tab.id
+        activeSearchText = tab.searchQuery
+        volumes = source.volumes
+        cloudLocations = source.cloudLocations
+        sidebarTreeNodes = source.sidebarTreeNodes
+        trashItemCount = source.trashItemCount
+        if snapshotMode || source.activeTabID == tab.id { currentItems = source.currentItems }
+        refresh()
+    }
+
+    /// Keep the pane's listing, search and watcher alive across a window
+    /// transfer. Commands and persistence now belong to the destination.
+    func attach(to workspace: ExplorerWorkspace, sharingWith target: ExplorerStore) {
+        self.workspace = workspace
+        guard shared !== target.shared else { return }
+        let visibilityChanged = settings.showHiddenFiles != target.settings.showHiddenFiles
+        shared = target.shared
+        clipboardManager = target.clipboardManager
+        persistenceService = target.persistenceService
+        if visibilityChanged { refresh() }
+    }
+
+    func retirePane() {
+        listingTask?.cancel()
+        directoryWatcher.stop()
     }
 
     private func bootstrapLiveState() {
@@ -226,17 +365,26 @@ public final class ExplorerStore {
     }
 
     public func closeTab(id: UUID) {
+        guard removeTab(id: id) != nil else { return }
+        persistSessionIfNeeded()
+    }
+
+    /// The workspace persists a transfer only after inserting the tab at its
+    /// destination. A persisted intermediate state would lose the moved tab.
+    func removeTab(id: UUID) -> ExplorerTab? {
         guard tabs.count > 1, let index = tabs.firstIndex(where: { $0.id == id }) else {
-            return
+            return nil
         }
-        tabs.remove(at: index)
+        let removed = tabs.remove(at: index)
         if activeTabID == id {
             let nextIndex = min(index, tabs.count - 1)
             activeTabID = tabs[nextIndex].id
             activeSearchText = activeTab.searchQuery
+            inlineRenamingURL = nil
+            isEditingPath = false
             triggerRefresh()
         }
-        persistSessionIfNeeded()
+        return removed
     }
 
     public func closeOtherTabs(keeping id: UUID) {
@@ -394,7 +542,9 @@ public final class ExplorerStore {
             return .folder(url.deletingLastPathComponent())
         case .search(_, let scope, _):
             return .folder(scope)
-        case .gallery, .thisPC, .recycleBin, .network:
+        case .docker(let location):
+            return location.parent
+        case .gallery, .thisPC, .recycleBin, .network, .tailscale:
             return .home
         case .home:
             return nil
@@ -421,16 +571,31 @@ public final class ExplorerStore {
         }
 
         let location = activeTab.location
+        let tabID = activeTabID
         let showHidden = settings.showHiddenFiles
         let fs = fileSystemService
 
+        // Docking can move this tab to another store while a detached
+        // directory read is in flight. Never apply that result to its neighbor.
+        func stillCurrent() -> Bool {
+            !Task.isCancelled && activeTabID == tabID && activeTab.location == location
+                && settings.showHiddenFiles == showHidden
+        }
+
         switch location {
-        case .home, .thisPC, .network:
+        case .home, .thisPC, .network, .tailscale, .docker:
             directoryWatcher.stop()
             tccPermissionWarningURL = nil
             isSearching = false
             currentItems = []
             groupedSections = []
+            if let directory = location.dockerLocation {
+                await docker.refresh(directory, showHidden: showHidden)
+            } else if location == .thisPC {
+                await docker.discover()
+            } else if location == .tailscale {
+                await tailscale.discover()
+            }
             trashItemCount = await Task.detached(priority: .utility) {
                 fs.trashCount()
             }.value
@@ -442,6 +607,7 @@ public final class ExplorerStore {
             let items = await Task.detached(priority: .userInitiated) {
                 fs.listGalleryItems()
             }.value
+            guard stillCurrent() else { return }
             currentItems = items
             applySortAndGrouping()
 
@@ -455,6 +621,7 @@ public final class ExplorerStore {
             let items = await Task.detached(priority: .userInitiated) {
                 (try? fs.listTrash()) ?? []
             }.value
+            guard stillCurrent() else { return }
             currentItems = items
             trashItemCount = items.count
             applySortAndGrouping()
@@ -472,6 +639,7 @@ public final class ExplorerStore {
                 }
             }.value
 
+            guard stillCurrent() else { return }
             switch result {
             case .success(let items):
                 tccPermissionWarningURL = nil
@@ -496,7 +664,7 @@ public final class ExplorerStore {
             directoryWatcher.stop()
             tccPermissionWarningURL = nil
             isSearching = true
-            defer { isSearching = false }
+            defer { if stillCurrent() { isSearching = false } }
             do {
                 let results = try await searchService.search(
                     in: scope,
@@ -504,12 +672,13 @@ public final class ExplorerStore {
                     filters: filters,
                     includeHidden: showHidden
                 )
-                if Task.isCancelled { return }
+                guard stillCurrent() else { return }
                 currentItems = results
                 applySortAndGrouping()
             } catch is CancellationError {
                 return
             } catch {
+                guard stillCurrent() else { return }
                 lastErrorMessage = error.localizedDescription
             }
         }
@@ -657,6 +826,10 @@ public final class ExplorerStore {
 
     // MARK: - Selection
 
+    package var selectableURLs: [URL] {
+        activeTab.location == .thisPC ? thisPCItems.map(\.id) : selectableFiles.map(\.url)
+    }
+
     public func selectItem(url: URL, extending: Bool = false, toggling: Bool = false) {
         var tab = activeTab
         if extending {
@@ -679,10 +852,11 @@ public final class ExplorerStore {
 
     public func selectRange(to url: URL) {
         var tab = activeTab
-        guard let targetIndex = currentItems.firstIndex(where: { $0.url == url }) else { return }
+        let urls = selectableURLs
+        guard let targetIndex = urls.firstIndex(of: url) else { return }
         let anchorIndex: Int
         if let anchor = tab.anchorURL,
-           let found = currentItems.firstIndex(where: { $0.url == anchor }) {
+           let found = urls.firstIndex(of: anchor) {
             anchorIndex = found
         } else {
             anchorIndex = targetIndex
@@ -690,15 +864,16 @@ public final class ExplorerStore {
         }
         let lower = min(anchorIndex, targetIndex)
         let upper = max(anchorIndex, targetIndex)
-        tab.selectedURLs = Set(currentItems[lower...upper].map(\.url))
+        tab.selectedURLs = Set(urls[lower...upper])
         activeTab = tab
     }
 
     public func selectAll() {
         var tab = activeTab
-        tab.selectedURLs = Set(currentItems.map(\.url))
+        let urls = selectableURLs
+        tab.selectedURLs = Set(urls)
         if tab.anchorURL == nil {
-            tab.anchorURL = currentItems.first?.url
+            tab.anchorURL = urls.first
         }
         activeTab = tab
     }
@@ -712,7 +887,7 @@ public final class ExplorerStore {
 
     public func invertSelection() {
         var tab = activeTab
-        let all = Set(currentItems.map(\.url))
+        let all = Set(selectableURLs)
         tab.selectedURLs = all.subtracting(tab.selectedURLs)
         activeTab = tab
     }
@@ -720,26 +895,27 @@ public final class ExplorerStore {
     public func setSelection(_ urls: Set<URL>) {
         var tab = activeTab
         tab.selectedURLs = urls
-        if let first = currentItems.first(where: { urls.contains($0.url) }) {
-            tab.anchorURL = first.url
-        }
+        tab.anchorURL = selectableURLs.first(where: urls.contains)
         activeTab = tab
     }
 
     // MARK: - Clipboard
 
     public func copySelectedItems() {
+        if activeTab.location.dockerLocation != nil { return setDockerClipboard(.copy) }
         let urls = selectedItems.map(\.url)
         copyItems(urls: urls)
     }
 
     public func cutSelectedItems() {
+        if activeTab.location.dockerLocation != nil { return setDockerClipboard(.cut) }
         let urls = selectedItems.map(\.url)
         cutItems(urls: urls)
     }
 
     public func copyItems(urls: [URL]) {
         guard !urls.isEmpty else { return }
+        shared.dockerClipboard = nil
         if snapshotMode {
             clipboardPayload = ClipboardPayload(operation: .copy, urls: urls)
         } else {
@@ -748,7 +924,8 @@ public final class ExplorerStore {
     }
 
     public func cutItems(urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        guard canModifyItems(urls: urls) else { return }
+        shared.dockerClipboard = nil
         if snapshotMode {
             clipboardPayload = ClipboardPayload(operation: .cut, urls: urls)
         } else {
@@ -758,10 +935,59 @@ public final class ExplorerStore {
 
     public func syncClipboardFromSystem() {
         guard !snapshotMode else { return }
+        if shared.dockerClipboard?.changeCount != clipboardManager.changeCount { shared.dockerClipboard = nil }
         clipboardPayload = clipboardManager.currentPayload()
     }
 
+    private func setDockerClipboard(_ operation: ClipboardOperation) {
+        guard canRequestDocker(operation == .cut ? .move : .copy), let directory = docker.directory,
+              let entry = selectedDockerEntry else { return }
+        let source = directory.appending(entry.name)
+        if !snapshotMode { clipboardManager.writeContainerPath(source) }
+        clipboardPayload = nil
+        shared.dockerClipboard = (source, operation, clipboardManager.changeCount)
+    }
+
+    package var dockerCutSource: DockerLocation? {
+        shared.dockerClipboard?.operation == .cut ? shared.dockerClipboard?.source : nil
+    }
+
+    private func pasteDockerItem(_ source: DockerLocation, operation: ClipboardOperation, to folder: DockerLocation) {
+        guard source.container?.id == folder.container?.id else {
+            lastErrorMessage = "Choose a folder on the same Docker drive. To transfer between containers, copy to this Mac and import."
+            return
+        }
+        guard !snapshotMode else { return }
+        Task {
+            do {
+                if operation == .cut {
+                    try await docker.move(source, to: folder)
+                    if dockerCutSource == source { shared.dockerClipboard = nil }
+                } else {
+                    try await docker.copy(source, to: folder)
+                }
+                for pane in workspace?.stores ?? [self] {
+                    if pane.activeTab.location == .docker(folder) ||
+                        (operation == .cut && pane.activeTab.location == source.parent) { pane.refresh() }
+                }
+            } catch {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
     public func pasteIntoCurrentFolder() {
+        if canRequestDocker(.importItems), let folder = docker.directory {
+            syncClipboardFromSystem()
+            if let clipboard = shared.dockerClipboard {
+                pasteDockerItem(clipboard.source, operation: clipboard.operation, to: folder)
+                return
+            }
+            // The import confirmation always copies. A cut on this Mac must
+            // not remove the source or implicitly transfer it across systems.
+            pendingDockerPaste = clipboardPayload?.urls.filter(\.isFileURL) ?? []
+            return
+        }
         guard let folder = activeTab.location.urlIfFolder else { return }
         paste(into: folder)
     }
@@ -898,6 +1124,7 @@ public final class ExplorerStore {
     }
 
     public func beginInlineRename(for url: URL) {
+        guard activeTab.location != .home else { return }
         inlineRenamingURL = url
     }
 
@@ -913,6 +1140,7 @@ public final class ExplorerStore {
     }
 
     public func renameItem(at url: URL, to newName: String) {
+        guard canModifyItems(urls: [url]) else { return }
         if snapshotMode {
             renameInMemory(at: url, to: newName)
             return
@@ -924,6 +1152,7 @@ public final class ExplorerStore {
 
     @discardableResult
     public func performRenameItem(at url: URL, to newName: String) async -> URL? {
+        guard canModifyItems(urls: [url]) else { return nil }
         do {
             let newURL = try await operationsEngine.renameItem(at: url, to: newName)
             if newURL != url.standardizedFileURL {
@@ -944,7 +1173,7 @@ public final class ExplorerStore {
     }
 
     public func deleteItems(urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        guard canModifyItems(urls: urls) else { return }
         if snapshotMode {
             let set = Set(urls)
             currentItems.removeAll { set.contains($0.url) }
@@ -961,7 +1190,7 @@ public final class ExplorerStore {
     }
 
     public func performDeleteItems(urls: [URL]) async {
-        guard !urls.isEmpty else { return }
+        guard canModifyItems(urls: urls) else { return }
         do {
             let pairs = try await operationsEngine.moveToTrash(urls: urls)
             for pair in pairs {
@@ -986,7 +1215,7 @@ public final class ExplorerStore {
     }
 
     public func permanentDeleteItems(urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        guard canModifyItems(urls: urls) else { return }
         if snapshotMode {
             let set = Set(urls)
             currentItems.removeAll { set.contains($0.url) }
@@ -1002,7 +1231,7 @@ public final class ExplorerStore {
     }
 
     public func performPermanentDeleteItems(urls: [URL]) async {
-        guard !urls.isEmpty else { return }
+        guard canModifyItems(urls: urls) else { return }
         do {
             try await operationsEngine.permanentDelete(urls: urls)
             for url in urls {
@@ -1023,7 +1252,7 @@ public final class ExplorerStore {
     }
 
     public func duplicateItems(urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        guard canModifyItems(urls: urls) else { return }
         if snapshotMode {
             for url in urls {
                 guard let item = currentItems.first(where: { $0.url == url }) else { continue }
@@ -1062,7 +1291,7 @@ public final class ExplorerStore {
 
     @discardableResult
     public func performDuplicateItems(urls: [URL]) async -> [URL] {
-        guard !urls.isEmpty else { return [] }
+        guard canModifyItems(urls: urls) else { return [] }
         let opID = UUID()
         let task = Task { @MainActor [weak self] () -> [URL] in
             guard let self else { return [] }
@@ -1100,40 +1329,63 @@ public final class ExplorerStore {
     }
 
     public func zipItems(urls: [URL]) {
-        guard let first = urls.first else { return }
+        compressItems(urls: urls, format: .zip)
+    }
+
+    public func showCompressionOptions(urls: [URL]) {
+        compressionRequest = CompressionRequest(urls: urls)
+    }
+
+    public func compressItems(urls: [URL], format: ArchiveFormat) {
+        guard let options = ArchiveOptions(format: format, urls: urls) else { return }
+        compressItems(urls: urls, options: options)
+    }
+
+    package func compressItems(urls: [URL], options: ArchiveOptions) {
+        guard !urls.isEmpty, let baseName = options.fileName else { return }
         if snapshotMode {
-            let baseName = urls.count == 1 ? "\(first.deletingPathExtension().lastPathComponent).zip" : "Archive.zip"
-            let zipName = uniqueItemName(base: baseName, isFolder: false)
-            let zipURL = first.deletingLastPathComponent().appendingPathComponent(zipName)
+            let name = uniqueItemName(base: baseName, isFolder: false)
+            let url = options.destinationFolder.appendingPathComponent(name)
             let archiveItem = FileItem(
-                url: zipURL,
-                name: zipName,
-                displayName: zipName,
-                fileExtension: "zip",
+                url: url,
+                name: name,
+                displayName: name,
+                fileExtension: url.pathExtension,
                 kind: .archive,
                 isDirectory: false,
                 size: 1024,
-                typeDescription: "Compressed (zipped) Folder"
+                typeDescription: options.format == .zip ? "Compressed (zipped) Folder" : "\(options.format.rawValue) archive"
             )
             currentItems.append(archiveItem)
             applySortAndGrouping()
             return
         }
         Task { @MainActor [weak self] in
-            _ = await self?.performZipItems(urls: urls)
+            _ = await self?.performCompressItems(urls: urls, options: options)
         }
     }
 
     @discardableResult
     public func performZipItems(urls: [URL]) async -> URL? {
-        guard !urls.isEmpty else { return nil }
+        guard let options = ArchiveOptions(format: .zip, urls: urls) else { return nil }
+        return await performCompressItems(urls: urls, options: options)
+    }
+
+    @discardableResult
+    package func performCompressItems(urls: [URL], options: ArchiveOptions) async -> URL? {
+        let tabID = activeTabID
+        let location = activeTab.location
         do {
-            let zipURL = try await operationsEngine.compressToZIP(urls: urls)
-            undoManager.record(.create(urls: [zipURL]))
+            let archive = try await operationsEngine.compress(urls: urls, options: options)
+            undoManager.record(.create(urls: [archive]))
             syncUndoState()
-            await refreshAsync()
-            selectItem(url: zipURL)
-            return zipURL
+            if activeTabID == tabID, activeTab.location == location {
+                await refreshAsync()
+                if activeTabID == tabID, activeTab.location == location, currentItems.contains(where: { $0.url == archive }) {
+                    selectItem(url: archive)
+                }
+            }
+            return archive
         } catch {
             lastErrorMessage = error.localizedDescription
             return nil
@@ -1496,6 +1748,11 @@ public final class ExplorerStore {
     }
 
     public func performSearch(query: String, filters: SearchFilters? = nil) {
+        guard activeTab.location.dockerLocation == nil else { return }
+        if activeTab.location == .tailscale {
+            activeSearchText = query
+            return
+        }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         activeSearchText = query
         if trimmed.isEmpty && !(filters?.isActive ?? false) {
@@ -1645,7 +1902,6 @@ public final class ExplorerStore {
     public func toggleHiddenFiles() {
         settings.showHiddenFiles.toggle()
         persistSettingsIfNeeded()
-        triggerRefresh()
     }
 
     public func toggleFileExtensions() {
@@ -1715,6 +1971,16 @@ public final class ExplorerStore {
             navigate(to: .recycleBin)
         case "network":
             navigate(to: .network)
+        case "tailscale", "tailscale://":
+            navigate(to: .tailscale)
+        case "docker", "docker://":
+            navigate(to: .docker(.root))
+        case _ where lowered.hasPrefix("docker://"):
+            if let location = docker.parseAddress(trimmed) {
+                navigate(to: .docker(location))
+            } else {
+                lastErrorMessage = "Open Docker under This PC to browse running containers."
+            }
         default:
             let expanded = (trimmed as NSString).expandingTildeInPath
             navigate(to: .folder(URL(fileURLWithPath: expanded)))
@@ -1963,6 +2229,12 @@ public final class ExplorerStore {
     // MARK: - Internal Helpers
 
     private func triggerRefresh() {
+        if activeTab.location != .tailscale { selectedPeerID = nil }
+        if activeTab.location.dockerLocation != docker.directory {
+            pendingDockerPaste = []
+            docker.selectedEntry = nil
+            docker.requestedAction = nil
+        }
         if snapshotMode {
             refreshCurrentListingInMemory()
             return
@@ -2087,9 +2359,13 @@ public final class ExplorerStore {
         try? persistenceService.saveFavorites(favoriteFiles)
     }
 
-    private func persistSessionIfNeeded() {
-        guard !snapshotMode else { return }
-        try? persistenceService.saveSession(PersistedTabSession(tabs: tabs, activeTabID: activeTabID))
+    func persistSessionIfNeeded(unlessSharedWith destination: ExplorerStore? = nil) {
+        // Both windows usually write the same file. Commit the destination
+        // only, so no intermediate save can drop the tab being transferred.
+        guard !snapshotMode, workspace?.isEmpty != true,
+              destination?.persistenceService.baseDirectory != persistenceService.baseDirectory else { return }
+        let session = workspace?.session ?? PersistedTabSession(tabs: tabs, activeTabID: activeTabID)
+        try? persistenceService.saveSession(session)
     }
 
     private func uniqueItemName(base: String, isFolder: Bool) -> String {

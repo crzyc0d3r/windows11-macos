@@ -6,6 +6,12 @@ public struct TrafficLightMask: Sendable {
     public let frameAX: CGRect
     public let buttonCount: Int
 
+    private init(relativeRect: CGRect, in window: CGRect, buttonCount: Int) {
+        self.relativeRect = relativeRect
+        frameAX = relativeRect.offsetBy(dx: window.minX, dy: window.minY)
+        self.buttonCount = buttonCount
+    }
+
     /// Supply only frames from native AX window-button attributes or subroles.
     public init?(windowAXFrame window: CGRect, buttonAXFrames: [CGRect]) {
         let bounds = CGRect(origin: .zero, size: window.size)
@@ -45,8 +51,38 @@ public struct TrafficLightMask: Sendable {
         guard WindowChromeGeometry.isValidTrafficLightRelativeRect(mask, forWindowSize: window.size) else {
             return nil
         }
-        relativeRect = mask
-        frameAX = mask.offsetBy(dx: window.minX, dy: window.minY)
-        buttonCount = count
+        self.init(relativeRect: mask, in: window, buttonCount: count)
+    }
+
+    /// System Settings can return button positions from a different step of
+    /// its move animation. Its native button backing is two points inside
+    /// the padded AX mask. Measure both surfaces from the same server frame.
+    package func alignedToSettingsButtons(
+        in window: CGRect, pid: pid_t, windowID: CGWindowID,
+        snapshots: [OnScreenWindowSnapshot], previous: CGRect?
+    ) -> Self {
+        guard buttonCount == 3 else { return self }
+        func plausible(_ rect: CGRect) -> Bool {
+            rect.size == relativeRect.size &&
+                abs(rect.midX - relativeRect.midX) <= relativeRect.height / 2 &&
+                abs(rect.midY - relativeRect.midY) <= relativeRect.height / 2 &&
+                WindowChromeGeometry.isValidTrafficLightRelativeRect(rect, forWindowSize: window.size)
+        }
+        if let index = snapshots.firstIndex(where: { $0.pid == pid && $0.windowID == windowID }) {
+            let parent = snapshots[index].axBounds
+            let matches = snapshots[..<index].compactMap { child -> CGRect? in
+                guard child.pid == pid, parent.contains(child.axBounds) else { return nil }
+                let rect = child.axBounds.insetBy(dx: -2, dy: -2)
+                    .offsetBy(dx: -parent.minX, dy: -parent.minY)
+                return plausible(rect) ? rect : nil
+            }
+            if matches.count == 1 {
+                return Self(relativeRect: matches[0], in: window, buttonCount: buttonCount)
+            }
+        }
+        // The backing can disappear as the controls redraw. Keep the last
+        // measured offset only for a nearby row with unchanged dimensions.
+        guard let previous, plausible(previous) else { return self }
+        return Self(relativeRect: previous, in: window, buttonCount: buttonCount)
     }
 }

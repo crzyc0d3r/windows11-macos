@@ -237,7 +237,7 @@ enum SnapshotRunner {
         )
 
         // A wide drive view exercises the integrated caption, pinned folders,
-        // seven-column grid, folder previews, and single-selection outline.
+        // extra large grid, folder previews, and single-selection outline.
         let drive = tempRoot.appendingPathComponent("Studio Drive", isDirectory: true)
         let folders = [
             "Archives", "Assets", "Audio", "Code", "Contracts", "Design", "Documents", "Exports",
@@ -274,6 +274,87 @@ enum SnapshotRunner {
             }
         }
 
+        try renderScenario(
+            name: "12_docked_tabs_dark.png", outputDirectory: outputDirectory, isDark: true,
+            size: NSSize(width: 1240, height: 740),
+            configureWorkspace: { workspace in
+                let source = workspace.focused
+                source.newTab(at: .thisPC)
+                workspace.moveTab(source.activeTabID, to: source, edge: .right)
+            }
+        ) { store in
+            store.settings.theme = .dark
+            store.settings.rightPaneMode = .none
+            store.settings.showNavigationPane = true
+            store.navigate(to: .home)
+        }
+
+        // Split a tab below Workspace, then dock that whole window to the
+        // right of Studio Drive. Exercise the same transfers as a real drop.
+        try renderScenario(
+            name: "13_nested_docking_dark.png", outputDirectory: outputDirectory, isDark: true,
+            size: NSSize(width: 1660, height: 1020),
+            configureWorkspace: { destination in
+                let files = ExplorerStore(settings: destination.focused.settings, snapshotMode: true)
+                let incoming = ExplorerWorkspace(store: files)
+                files.navigate(to: .folder(fixturesDir))
+                files.currentItems = workspaceItems
+                files.setViewMode(.details)
+                files.newTab(at: .folder(photosDir))
+                guard incoming.moveTab(files.activeTabID, to: files, edge: .bottom),
+                      destination.dockWindow(incoming, to: destination.focused, edge: .right),
+                      destination.stores.count == 3 else {
+                    throw NSError(domain: "SnapshotRunner", code: 3, userInfo: [
+                        NSLocalizedDescriptionKey: "Could not dock the split Workspace and Photos window."
+                    ])
+                }
+                let photos = destination.focused
+                photos.currentItems = photoItems
+                photos.setGroupBy(.none)
+                photos.setViewMode(.largeIcons)
+                if let first = photos.currentItems.first { photos.selectItem(url: first.url) }
+            }
+        ) { store in
+            store.settings.theme = .dark
+            store.settings.rightPaneMode = .none
+            store.settings.showNavigationPane = true
+            store.newTab(at: .folder(drive))
+            store.currentItems = driveItems
+            store.setGroupBy(.none)
+            store.setViewMode(.largeIcons)
+        }
+
+        // Render the same selection at a smaller window size for comparing
+        // icon pitch, column flow, tile metadata and full-width content rows.
+        for (index, mode) in [ViewMode.mediumIcons, .smallIcons, .list, .tiles, .content].enumerated() {
+            try renderScenario(
+                name: "\(14 + index)_\(mode.rawValue)_light.png", outputDirectory: outputDirectory,
+                isDark: false, size: NSSize(width: 1040, height: 620)
+            ) { store in
+                store.settings.theme = .light
+                store.navigate(to: .folder(drive))
+                store.currentItems = driveItems
+                store.setGroupBy(.none)
+                store.setViewMode(mode)
+                store.setSelection(Set(store.currentItems.prefix(2).map(\.url)))
+            }
+        }
+        try renderScenario(name: "19_home_filter_light.png", outputDirectory: outputDirectory, isDark: false) { store in
+            store.settings.theme = .light
+            store.setHomeFilter(.pdf)
+            store.selectAll()
+        }
+        try renderScenario(name: "20_tailscale_light.png", outputDirectory: outputDirectory, isDark: false) { store in
+            store.settings.theme = .light
+            store.settings.rightPaneMode = .details
+            store.navigate(to: .tailscale)
+            store.selectedPeerID = store.tailscale.peers.first?.id
+        }
+        try renderScenario(name: "21_docker_dark.png", outputDirectory: outputDirectory, isDark: true) { store in
+            store.settings.theme = .dark
+            store.settings.rightPaneMode = .details
+            store.showDockerPreview()
+        }
         _ = baseStore
     }
 
@@ -285,6 +366,7 @@ enum SnapshotRunner {
         isDark: Bool,
         contextMenuAnchorPoint: CGPoint? = nil,
         size: NSSize = NSSize(width: 1440, height: 900),
+        configureWorkspace: ((ExplorerWorkspace) throws -> Void)? = nil,
         configure: (ExplorerStore) -> Void
     ) throws {
         let store = ExplorerStore(settings: .default, snapshotMode: true)
@@ -308,6 +390,7 @@ enum SnapshotRunner {
             store: store,
             contextMenuAnchorPoint: contextMenuAnchorPoint
         )
+        try configureWorkspace?(rootView.workspace)
         let hostingView = NSHostingView(rootView: rootView)
         hostingView.frame = NSRect(origin: .zero, size: size)
         hostingView.appearance = appearance

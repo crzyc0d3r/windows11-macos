@@ -7,7 +7,8 @@ import FileExplorerViews
 import SwiftUI
 
 public struct MainExplorerWindowView: View {
-    public let store: ExplorerStore
+    let workspace: ExplorerWorkspace
+    public var store: ExplorerStore { workspace.focused }
     public var contextMenuAnchorPoint: CGPoint?
     public var onMoveTabToNewWindow: ((ExplorerTab) -> Void)?
 
@@ -19,12 +20,32 @@ public struct MainExplorerWindowView: View {
         contextMenuAnchorPoint: CGPoint? = nil,
         onMoveTabToNewWindow: ((ExplorerTab) -> Void)? = nil
     ) {
-        self.store = store
+        self.init(
+            workspace: store.workspace ?? ExplorerWorkspace(store: store),
+            contextMenuAnchorPoint: contextMenuAnchorPoint,
+            onMoveTabToNewWindow: onMoveTabToNewWindow
+        )
+    }
+
+    init(
+        workspace: ExplorerWorkspace,
+        contextMenuAnchorPoint: CGPoint? = nil,
+        onMoveTabToNewWindow: ((ExplorerTab) -> Void)? = nil
+    ) {
+        self.workspace = workspace
         self.contextMenuAnchorPoint = contextMenuAnchorPoint
         self.onMoveTabToNewWindow = onMoveTabToNewWindow
     }
 
     public var body: some View {
+        // A transferred store may already belong to the destination while
+        // AppKit is finishing the drag and closing the source window.
+        if !workspace.isEmpty {
+            windowContent
+        }
+    }
+
+    private var windowContent: some View {
         let resolvedTheme = FluentTheme.resolve(
             theme: store.settings.theme,
             systemScheme: systemScheme,
@@ -32,7 +53,7 @@ public struct MainExplorerWindowView: View {
             compact: store.settings.compactView
         )
 
-        ZStack {
+        return ZStack {
             QuickLookBridgeView(store: store)
                 .frame(width: 0, height: 0)
 
@@ -54,8 +75,10 @@ public struct MainExplorerWindowView: View {
                         NavigationPaneView(store: store)
                     }
 
-                    ContentAreaView(store: store)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ExplorerPaneArea(onDetach: onMoveTabToNewWindow) { pane in
+                        ContentAreaView(store: pane)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if store.settings.rightPaneMode != .none {
                         RightInspectorContainerView(store: store)
@@ -67,14 +90,19 @@ public struct MainExplorerWindowView: View {
             }
             .allowsHitTesting(store.contextMenuTarget == nil)
 
-            FileOperationOverlayView(store: store)
+            ForEach(workspace.stores, id: \.paneID) { pane in
+                FileOperationOverlayView(store: pane)
+                ConflictResolutionDialogView(store: pane)
+            }
             Win11ContextMenuOverlay(store: store, anchorPoint: contextMenuAnchorPoint)
-            ConflictResolutionDialogView(store: store)
             PropertiesDialogView(store: store)
             SettingsOptionsDialogView(store: store)
+            CompressionOptionsDialogView(store: store)
         }
         .ignoresSafeArea(.container, edges: .top)
         .focusedSceneValue(store)
+        .environment(workspace)
+        .environment(ExplorerTabDrag.shared)
         .environment(\.fluentTheme, resolvedTheme)
         .preferredColorScheme(preferredColorScheme)
         .frame(minWidth: 920, minHeight: 580)

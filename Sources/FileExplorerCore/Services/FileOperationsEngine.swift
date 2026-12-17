@@ -432,61 +432,113 @@ public actor FileOperationsEngine {
         return movedPairs
     }
 
-    // MARK: - ZIP Compression & Extraction via /usr/bin/ditto
+    // MARK: - Compression and extraction
 
     public func compressToZIP(urls: [URL], archiveName: String? = nil) async throws -> URL {
-        guard let first = urls.first else {
+        guard var options = ArchiveOptions(format: .zip, urls: urls) else {
             throw FileSystemError.operationFailed("No items selected to compress.")
         }
-        let parentDir = first.standardizedFileURL.deletingLastPathComponent()
-        let baseName: String
-        if let archiveName, !archiveName.isEmpty {
-            baseName = archiveName.hasSuffix(".zip") ? archiveName : "\(archiveName).zip"
-        } else if urls.count == 1 {
-            let stem = first.deletingPathExtension().lastPathComponent
-            baseName = "\(stem).zip"
-        } else {
-            baseName = "Archive.zip"
+        if let archiveName, !archiveName.isEmpty { options.name = archiveName }
+        return try await compress(urls: urls, options: options)
+    }
+
+    package func compress(urls: [URL], options: ArchiveOptions) async throws -> URL {
+        guard let first = urls.first, let fileName = options.fileName,
+              options.format.methods.contains(options.method), (1...9).contains(options.level),
+              urls.allSatisfy(\.isFileURL), options.destinationFolder.isFileURL else {
+            throw FileSystemError.operationFailed("Choose files, a valid archive name and compression options.")
+        }
+        let destination = options.destinationFolder.standardizedFileURL
+        let targetComponents = destination.resolvingSymlinksInPath().pathComponents
+        guard !urls.contains(where: { targetComponents.starts(with: $0.resolvingSymlinksInPath().pathComponents) }) else {
+            throw FileSystemError.operationFailed("Save the archive outside the folders being compressed.")
         }
 
-        let uniqueZipName = uniqueName(base: baseName, in: parentDir, isFolder: false)
-        let zipURL = parentDir.appendingPathComponent(uniqueZipName)
+        // Publish only a complete archive. A failed command cannot overwrite an existing file.
+        let fm = FileManager.default
+        let work = destination.appendingPathComponent(".fe-archive-\(UUID())", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: work) }
+        let output = work.appendingPathComponent("output.\(options.fileExtension)")
 
-        if urls.count == 1 {
-            try await runProcess(
-                executable: "/usr/bin/ditto",
-                arguments: ["-c", "-k", "--sequesterRsrc", "--keepParent", first.path, zipURL.path]
-            )
-        } else {
-            let fm = FileManager.default
-            let stagingDir = fm.temporaryDirectory.appendingPathComponent("fe-zip-\(UUID().uuidString)", isDirectory: true)
-            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-            defer { try? fm.removeItem(at: stagingDir) }
-
+        let useDitto = options.format == .zip && options.method == .deflate
+        var root = first.deletingLastPathComponent()
+        var names = urls.map(\.lastPathComponent)
+        // ditto needs one input. Mixed-folder selections also need unique entry names.
+        let mixedParents = urls.contains { $0.deletingLastPathComponent() != root }
+        if (useDitto && urls.count > 1) || mixedParents {
+            root = work.appendingPathComponent("items", isDirectory: true)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            names.removeAll(keepingCapacity: true)
             for url in urls {
-                let dest = stagingDir.appendingPathComponent(url.lastPathComponent)
-                try fm.copyItem(at: url, to: dest)
+                let name = uniqueName(base: url.lastPathComponent, in: root, isFolder: url.hasDirectoryPath)
+                try fm.copyItem(at: url, to: root.appendingPathComponent(name))
+                names.append(name)
             }
-            try await runProcess(
-                executable: "/usr/bin/ditto",
-                arguments: ["-c", "-k", "--sequesterRsrc", stagingDir.path, zipURL.path]
-            )
         }
-        return zipURL.standardizedFileURL
+
+        if useDitto {
+            var arguments = ["-c", "-k", "--sequesterRsrc", "--zlibCompressionLevel", String(options.level)]
+            if urls.count == 1 { arguments.append("--keepParent") }
+            arguments += [urls.count == 1 ? first.path : root.path, output.path]
+            try await runProcess(executable: "/usr/bin/ditto", arguments: arguments)
+        } else {
+            // bsdtar reads these as literal relative paths, including newlines, "-" and "@".
+            // A NUL-delimited list also avoids the argument length limit for large selections.
+            let list = work.appendingPathComponent("files")
+            let paths = names.map { "./\($0)\0" }.joined()
+            try Data(paths.utf8).write(to: list)
+            let arguments = ["-cf", output.path] + tarArguments(for: options)
+                + ["-C", root.path, "--null", "-T", list.path]
+            try await runProcess(executable: "/usr/bin/tar", arguments: arguments)
+        }
+
+        let name = uniqueName(base: fileName, in: destination, isFolder: false, preserving: options.fileExtension)
+        let archive = destination.appendingPathComponent(name)
+        try fm.moveItem(at: output, to: archive)
+        return archive.standardizedFileURL
+    }
+
+    private func tarArguments(for options: ArchiveOptions) -> [String] {
+        let method = options.method == .store ? "store" : options.method.rawValue.lowercased()
+        switch options.format {
+        case .zip:
+            return ["--format=zip", "--options", "zip:compression=store"]
+        case .sevenZip:
+            let settings = "7zip:compression=\(method),7zip:compression-level=\(options.level)"
+            return ["--format=7zip", "--options", settings]
+        case .tar:
+            var arguments = ["--format=paxr"]
+            if options.method != .store {
+                arguments += ["--\(method)", "--options", "\(method):compression-level=\(options.level)"]
+            }
+            return arguments
+        }
     }
 
     public func extractArchive(at archiveURL: URL, to destinationFolder: URL? = nil) async throws -> URL {
         let source = archiveURL.standardizedFileURL
         let parentDir = destinationFolder?.standardizedFileURL ?? source.deletingLastPathComponent()
-        let baseFolderName = source.deletingPathExtension().lastPathComponent
+        let stem = source.deletingPathExtension()
+        let compressedTar = stem.pathExtension.lowercased() == "tar" && ["gz", "bz2", "xz"].contains(source.pathExtension.lowercased())
+        let baseFolderName = (compressedTar ? stem.deletingPathExtension() : stem).lastPathComponent
+        if destinationFolder != nil {
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        }
         let uniqueFolder = uniqueName(base: baseFolderName, in: parentDir, isFolder: true)
         let extractDir = parentDir.appendingPathComponent(uniqueFolder, isDirectory: true)
 
-        try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
-        try await runProcess(
-            executable: "/usr/bin/ditto",
-            arguments: ["-x", "-k", source.path, extractDir.path]
-        )
+        try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: false)
+        do {
+            if source.pathExtension.lowercased() == "zip" {
+                try await runProcess(executable: "/usr/bin/ditto", arguments: ["-x", "-k", source.path, extractDir.path])
+            } else {
+                try await runProcess(executable: "/usr/bin/tar", arguments: ["-xf", source.path, "-C", extractDir.path])
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: extractDir)
+            throw error
+        }
         return extractDir.standardizedFileURL
     }
 
@@ -628,7 +680,7 @@ public actor FileOperationsEngine {
         return total
     }
 
-    public func uniqueName(base: String, in directory: URL, isFolder: Bool) -> String {
+    public func uniqueName(base: String, in directory: URL, isFolder: Bool, preserving suffix: String? = nil) -> String {
         let fm = FileManager.default
         if !fm.fileExists(atPath: directory.appendingPathComponent(base).path) {
             return base
@@ -639,6 +691,10 @@ public actor FileOperationsEngine {
         if isFolder || !base.contains(".") {
             stem = base
             ext = ""
+        } else if let suffix, base.lowercased().hasSuffix(".\(suffix)") {
+            // Keep compound extensions together, e.g. "Archive (2).tar.gz".
+            stem = String(base.dropLast(suffix.count + 1))
+            ext = String(base.suffix(suffix.count))
         } else {
             let temp = URL(fileURLWithPath: base)
             stem = temp.deletingPathExtension().lastPathComponent
@@ -675,31 +731,28 @@ public actor FileOperationsEngine {
 
     private func runProcess(executable: String, arguments: [String]) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-
-            let stderrPipe = Pipe()
-            process.standardError = stderrPipe
-
-            process.terminationHandler = { proc in
-                if proc.terminationStatus == 0 {
-                    continuation.resume()
-                } else {
-                    let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                    let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                    continuation.resume(
-                        throwing: FileSystemError.operationFailed(
-                            msg?.isEmpty == false ? msg! : "Process exited with status \(proc.terminationStatus)."
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: executable)
+                process.arguments = arguments
+                process.standardInput = FileHandle.nullDevice
+                let errors = Pipe()
+                process.standardError = errors
+                do {
+                    try process.run()
+                    // Drain while running so a full stderr pipe cannot block the archiver.
+                    let data = errors.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    guard process.terminationStatus == 0 else {
+                        let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                        throw FileSystemError.operationFailed(
+                            message.isEmpty ? "Process exited with status \(process.terminationStatus)." : message
                         )
-                    )
+                    }
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
                 }
-            }
-
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(throwing: error)
             }
         }
     }

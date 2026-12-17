@@ -1,15 +1,28 @@
 import AppKit
 import ApplicationServices
-import SwiftUI
 import Win11ShellCore
+import Win11ShellUI
+
+extension NSScreen {
+    // Already excludes the notch. Pass zero as the remaining safe inset to
+    // the layout routines so a full-width caption cannot dock into that band.
+    var shellWorkFrame: CGRect {
+        MenuBarEdgeGuard.workFrame(screen: frame, visible: visibleFrame, safeTop: safeAreaInsets.top)
+    }
+}
 
 @MainActor
 public final class WindowSnapManager {
+    struct DragPreview: Equatable {
+        let zone: WindowSnapZone
+        let screen: NSScreen
+        let windowID: CGWindowID
+    }
+
     private let model: RunningAppsModel
     private var savedRestoreFrames: [String: CGRect] = [:]
     private var previewPanel: NonActivatingFloatingPanel?
-    private var activePreviewZone: WindowSnapZone?
-    private var activePreviewScreen: NSScreen?
+    private var activePreview: DragPreview?
 
     private var dragMonitors: [Any] = []
     private var dragCandidateWindow: AXWindowInfo?
@@ -19,18 +32,35 @@ public final class WindowSnapManager {
 
     public var onWindowFrameChanged: (() -> Void)?
     public var suppressGlobalDragMonitor: Bool = false
-    public var currentPreviewZone: WindowSnapZone? { activePreviewZone }
-    public var currentPreviewScreen: NSScreen? { activePreviewScreen }
+    public var currentPreviewZone: WindowSnapZone? { activePreview?.zone }
 
-    public func targetAXFrame(for zone: WindowSnapZone, on screen: NSScreen, bundleID: String = "") -> CGRect {
+    var replacementHeight: ((CGWindowID) -> CGFloat)?
+
+    func reservedHeight(for windowID: CGWindowID, bundleID: String) -> CGFloat {
+        WindowChromeGeometry.reservedBarHeight(
+            model.config.externalBarHeight(for: bundleID), replacing: replacementHeight?(windowID) ?? 0
+        )
+    }
+
+    func maximizedCaptionHeight(on screen: NSScreen, bundleID: String) -> CGFloat {
+        WindowChromeGeometry.maximizedCaptionHeight(
+            screen: screen.frame, workFrame: screen.shellWorkFrame, safeTop: screen.safeAreaInsets.top,
+            externalBarHeight: model.config.externalBarHeight(for: bundleID)
+        )
+    }
+
+    private func targetAXFrame(
+        for zone: WindowSnapZone, on screen: NSScreen, windowID: CGWindowID, bundleID: String = ""
+    ) -> CGRect {
         WindowChromeGeometry.snapAXFrame(
             for: zone,
             screenFrameCocoa: screen.frame,
-            visibleFrameCocoa: screen.visibleFrame,
+            visibleFrameCocoa: screen.shellWorkFrame,
             primaryScreenHeight: AccessibilityBridge.primaryScreenHeight(),
-            barHeight: model.config.externalBarHeight(for: bundleID),
+            barHeight: reservedHeight(for: windowID, bundleID: bundleID),
             taskbarHeight: CGFloat(model.config.taskbarHeight),
-            safeAreaTopInset: screen.safeAreaInsets.top
+            safeAreaTopInset: 0,
+            maximizedCaptionHeight: maximizedCaptionHeight(on: screen, bundleID: bundleID)
         )
     }
 
@@ -55,23 +85,37 @@ public final class WindowSnapManager {
         applySnapZone(.rightHalf)
     }
 
+    private func restoreWindow(_ window: AXWindowInfo, bundleID: String, frame: CGRect, on screen: NSScreen) {
+        let destination = AccessibilityBridge.screenContaining(axFrame: frame) ?? screen
+        let minY = AccessibilityBridge.primaryScreenHeight() - destination.shellWorkFrame.maxY
+            + reservedHeight(for: window.windowID, bundleID: bundleID)
+        var restored = frame
+        restored.origin.y = max(minY, frame.minY)
+        AccessibilityBridge.setFrame(window.element, axFrame: restored)
+    }
+
+    // Recheck at action time. A sheet may have opened since the last
+    // caption scan, and a shortcut can arrive without a visible caption.
+    private func permitsMaximize(_ window: AXWindowInfo, bundleID: String) -> Bool {
+        bundleID == model.config.fileExplorerBundleID ||
+            AccessibilityBridge.windowChrome(for: window.element)?.capabilities.allowsMaximize == true
+    }
+
     public func toggleMaximize(window: AXWindowInfo? = nil, bundleID: String? = nil) {
         guard let target = resolveTarget(window: window, bundleID: bundleID) else { return }
         let (win, bid, screen) = target
         let key = windowKey(win, bundleID: bid)
 
         if isWindowMaximized(win, on: screen, bundleID: bid) {
+            guard permitsMaximize(win, bundleID: bid) else { return }
             if let restore = savedRestoreFrames.removeValue(forKey: key) {
-                AccessibilityBridge.setFrame(win.element, axFrame: restore)
+                restoreWindow(win, bundleID: bid, frame: restore, on: screen)
             } else {
-                let fallback = centeredRestoreAXFrame(on: screen, bundleID: bid)
+                let fallback = centeredRestoreAXFrame(on: screen, windowID: win.windowID, bundleID: bid)
                 AccessibilityBridge.setFrame(win.element, axFrame: fallback)
             }
             onWindowFrameChanged?()
         } else {
-            if savedRestoreFrames[key] == nil && shouldSaveRestoreFrame(win, on: screen, bundleID: bid) {
-                savedRestoreFrames[key] = win.axFrame
-            }
             applySnapZone(.maximized, to: win, bundleID: bid)
         }
     }
@@ -82,9 +126,9 @@ public final class WindowSnapManager {
 
         if isWindowMaximized(win, on: screen, bundleID: bid) || (savedRestoreFrames[key] != nil && isNearAnySnapZone(win, on: screen, bundleID: bid)) {
             if let restore = savedRestoreFrames.removeValue(forKey: key) {
-                AccessibilityBridge.setFrame(win.element, axFrame: restore)
+                restoreWindow(win, bundleID: bid, frame: restore, on: screen)
             } else {
-                AccessibilityBridge.setFrame(win.element, axFrame: centeredRestoreAXFrame(on: screen, bundleID: bid))
+                AccessibilityBridge.setFrame(win.element, axFrame: centeredRestoreAXFrame(on: screen, windowID: win.windowID, bundleID: bid))
             }
             onWindowFrameChanged?()
         } else {
@@ -101,25 +145,32 @@ public final class WindowSnapManager {
         onWindowFrameChanged?()
     }
 
+    @discardableResult
     public func applySnapZone(
         _ zone: WindowSnapZone,
         to window: AXWindowInfo? = nil,
         bundleID: String? = nil,
-        screen overrideScreen: NSScreen? = nil
-    ) {
+        screen overrideScreen: NSScreen? = nil,
+        currentFrame: CGRect? = nil
+    ) -> CGRect? {
         guard let target = resolveTarget(window: window, bundleID: bundleID, overrideScreen: overrideScreen) else {
-            return
+            return nil
         }
         let (win, bid, screen) = target
+        guard zone != .maximized || permitsMaximize(win, bundleID: bid) else {
+            cancelDragPreview()
+            return nil
+        }
         let key = windowKey(win, bundleID: bid)
         if savedRestoreFrames[key] == nil && shouldSaveRestoreFrame(win, on: screen, bundleID: bid) {
             savedRestoreFrames[key] = win.axFrame
         }
 
-        let targetAX = targetAXFrame(for: zone, on: screen, bundleID: bid)
-        AccessibilityBridge.applyWindowChange(win, to: targetAX)
+        let targetAX = targetAXFrame(for: zone, on: screen, windowID: win.windowID, bundleID: bid)
+        AccessibilityBridge.applyWindowChange(win.withFrame(currentFrame ?? win.axFrame), to: targetAX)
         cancelDragPreview()
         onWindowFrameChanged?()
+        return targetAX
     }
 
     private func matchesMaximizedWidth(_ frame: CGRect, target: CGRect) -> Bool {
@@ -127,26 +178,26 @@ public final class WindowSnapManager {
     }
 
     public func isWindowMaximized(_ win: AXWindowInfo, on screen: NSScreen, bundleID: String = "") -> Bool {
-        let maxAX = targetAXFrame(for: .maximized, on: screen, bundleID: bundleID)
+        let maxAX = targetAXFrame(for: .maximized, on: screen, windowID: win.windowID, bundleID: bundleID)
         return matchesMaximizedWidth(win.axFrame, target: maxAX)
             && abs(win.axFrame.height - maxAX.height) < 24
             && abs(win.axFrame.minY - maxAX.minY) < 12
     }
 
     public func shouldRestoreSizeOnDrag(_ win: AXWindowInfo, on screen: NSScreen) -> Bool {
-        let maxAX = targetAXFrame(for: .maximized, on: screen)
+        let maxAX = targetAXFrame(for: .maximized, on: screen, windowID: win.windowID)
         return matchesMaximizedWidth(win.axFrame, target: maxAX)
             && win.axFrame.height >= maxAX.height - 40
     }
 
     private func shouldSaveRestoreFrame(_ win: AXWindowInfo, on screen: NSScreen, bundleID: String) -> Bool {
-        let maxAX = targetAXFrame(for: .maximized, on: screen, bundleID: bundleID)
+        let maxAX = targetAXFrame(for: .maximized, on: screen, windowID: win.windowID, bundleID: bundleID)
         return !(matchesMaximizedWidth(win.axFrame, target: maxAX) && win.axFrame.height >= maxAX.height - 20)
     }
 
     public func restoreSizeForDrag(window: AXWindowInfo, bundleID: String, on screen: NSScreen) -> CGSize {
         let key = windowKey(window, bundleID: bundleID)
-        return (savedRestoreFrames[key] ?? centeredRestoreAXFrame(on: screen, bundleID: bundleID)).size
+        return (savedRestoreFrames[key] ?? centeredRestoreAXFrame(on: screen, windowID: window.windowID, bundleID: bundleID)).size
     }
 
     public func clearSavedRestoreFrame(for window: AXWindowInfo, bundleID: String) {
@@ -158,10 +209,10 @@ public final class WindowSnapManager {
             return nil
         }
         let key = windowKey(window, bundleID: bundleID)
-        let baseFrame = savedRestoreFrames.removeValue(forKey: key) ?? centeredRestoreAXFrame(on: screen, bundleID: bundleID)
+        let baseFrame = savedRestoreFrames.removeValue(forKey: key) ?? centeredRestoreAXFrame(on: screen, windowID: window.windowID, bundleID: bundleID)
         let primaryH = AccessibilityBridge.primaryScreenHeight()
-        let barH = model.config.externalBarHeight(for: bundleID)
-        let screenTopAX = primaryH - min(screen.visibleFrame.maxY, screen.frame.maxY)
+        let barH = reservedHeight(for: window.windowID, bundleID: bundleID)
+        let screenTopAX = primaryH - screen.shellWorkFrame.maxY
         let minTopAX = screenTopAX + barH
 
         let desiredX = cursorAX.x - (baseFrame.width / 2)
@@ -188,7 +239,6 @@ public final class WindowSnapManager {
         }
 
         let primaryH = AccessibilityBridge.primaryScreenHeight()
-        let barH = CGFloat(model.config.windowBarHeight)
         let tbH = CGFloat(model.config.taskbarHeight)
         var adjusted = 0
 
@@ -207,14 +257,24 @@ public final class WindowSnapManager {
                 guard let screen = AccessibilityBridge.screenContaining(axFrame: win.axFrame) else {
                     continue
                 }
+                var reservation = reservedHeight(for: win.windowID, bundleID: bundleID)
+                // At launch the caption cache may still be cold. Measure only
+                // windows which could otherwise be pushed down needlessly.
+                if reservation > 0 && win.axFrame.minY < primaryH - screen.shellWorkFrame.maxY + reservation,
+                   let chrome = AccessibilityBridge.windowChrome(for: win.element) {
+                    reservation = WindowChromeGeometry.reservedBarHeight(
+                        model.config.externalBarHeight(for: bundleID), replacing: chrome.replaceableTitleHeight
+                    )
+                }
                 if let normalized = WindowChromeGeometry.normalizedAXFrame(
                     forAXWindowFrame: win.axFrame,
                     screenFrameCocoa: screen.frame,
-                    visibleFrameCocoa: screen.visibleFrame,
+                    visibleFrameCocoa: screen.shellWorkFrame,
                     primaryScreenHeight: primaryH,
-                    barHeight: model.config.externalBarHeight(for: bundleID),
+                    barHeight: reservation,
                     taskbarHeight: tbH,
-                    safeAreaTopInset: screen.safeAreaInsets.top
+                    safeAreaTopInset: 0,
+                    maximizedCaptionHeight: maximizedCaptionHeight(on: screen, bundleID: bundleID)
                 ) {
                     AccessibilityBridge.setFrame(win.element, axFrame: normalized)
                     adjusted += 1
@@ -222,55 +282,68 @@ public final class WindowSnapManager {
             }
         }
 
-        ShellLogger.log("Normalized \(adjusted) visible window(s) into Win11 work area (top=\(Int(barH))pt, bottom=\(Int(tbH))pt)")
+        ShellLogger.log("Normalized \(adjusted) visible window(s) into Win11 work area (top=\(Int(Win11Config.default.windowBarHeight))pt, bottom=\(Int(tbH))pt)")
         return adjusted
     }
 
     // MARK: - Drag-to-Edge/Corner Snap & Preview Overlay
 
-    public func updateDragPreview(mouseLocationCocoa: NSPoint) {
+    private func dragPreview(at mouseLocationCocoa: NSPoint, windowID: CGWindowID) -> DragPreview? {
         guard let screen = screenForMouse(mouseLocationCocoa),
               let zone = WindowChromeGeometry.dragSnapZone(
                 forMouseCocoa: mouseLocationCocoa,
                 screenFrameCocoa: screen.frame,
-                visibleFrameCocoa: screen.visibleFrame
+                visibleFrameCocoa: screen.shellWorkFrame
               )
-        else {
-            cancelDragPreview()
-            return
-        }
-
-        if activePreviewZone == zone && activePreviewScreen == screen {
-            return
-        }
-        activePreviewZone = zone
-        activePreviewScreen = screen
-        showPreviewOverlay(for: zone, on: screen)
+        else { return nil }
+        return DragPreview(zone: zone, screen: screen, windowID: windowID)
     }
 
-    @discardableResult
-    public func commitDragSnapIfActive(window: AXWindowInfo? = nil, bundleID: String? = nil) -> Bool {
-        guard let zone = activePreviewZone else {
+    func updateDragPreview(mouseLocationCocoa: NSPoint, windowID: CGWindowID, bundleID: String) {
+        guard let preview = dragPreview(at: mouseLocationCocoa, windowID: windowID) else {
             cancelDragPreview()
-            return false
+            return
         }
-        let targetScreen = activePreviewScreen
-        cancelDragPreview()
-        applySnapZone(zone, to: window, bundleID: bundleID, screen: targetScreen)
-        return true
+        guard activePreview != preview else { return }
+        activePreview = preview
+        showPreviewOverlay(for: preview, bundleID: bundleID)
+    }
+
+    // Dismiss synchronously on mouse-up, before any queued cross-process window changes.
+    func takeDragPreview(at point: NSPoint, windowID: CGWindowID) -> DragPreview? {
+        defer { cancelDragPreview() }
+        guard let activePreview, activePreview == dragPreview(at: point, windowID: windowID) else { return nil }
+        return activePreview
     }
 
     public func cancelDragPreview() {
-        activePreviewZone = nil
-        activePreviewScreen = nil
+        guard activePreview != nil else { return }
+        activePreview = nil
         previewPanel?.orderOut(nil)
     }
 
-    private func showPreviewOverlay(for zone: WindowSnapZone, on screen: NSScreen) {
-        let primaryH = AccessibilityBridge.primaryScreenHeight()
-        let axRect = targetAXFrame(for: zone, on: screen, bundleID: dragCandidateBundleID)
-        let cocoaRect = WindowChromeGeometry.axRectToCocoa(axRect, primaryScreenHeight: primaryH)
-        let insetRect = cocoaRect.insetBy(dx: 6, dy: 6)
+    private var movingSurfaceVisible = false
+
+    func setMovingSurfaceVisible(_ visible: Bool) {
+        guard movingSurfaceVisible != visible else { return }
+        movingSurfaceVisible = visible
+        if let previewPanel, previewPanel.isVisible, visible {
+            previewPanel.level = .init(rawValue: NSWindow.Level.normal.rawValue + 1)
+            previewPanel.orderFrontRegardless()
+        }
+    }
+
+    private func showPreviewOverlay(for preview: DragPreview, bundleID: String) {
+        let screen = preview.screen
+        let target = targetAXFrame(for: preview.zone, on: screen, windowID: preview.windowID, bundleID: bundleID)
+        let insetRect = WindowChromeGeometry.snapOutlineFrame(
+            forAXWindowFrame: target, primaryScreenHeight: AccessibilityBridge.primaryScreenHeight(),
+            screenFrameCocoa: screen.frame, visibleFrameCocoa: screen.shellWorkFrame,
+            safeAreaTopInset: 0,
+            barHeight: reservedHeight(for: preview.windowID, bundleID: bundleID),
+            taskbarHeight: CGFloat(model.config.taskbarHeight),
+            maximizedCaptionHeight: maximizedCaptionHeight(on: screen, bundleID: bundleID)
+        )
 
         if previewPanel == nil {
             let p = NonActivatingFloatingPanel(
@@ -279,19 +352,30 @@ public final class WindowSnapManager {
                 backing: .buffered,
                 defer: false
             )
-            p.level = .floating
+            p.isFloatingPanel = false
+            p.level = .normal
+            p.animationBehavior = .none
+            p.allowsNotchAreaPlacement = true
             p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
             p.backgroundColor = .clear
             p.isOpaque = false
             p.hasShadow = false
             p.ignoresMouseEvents = true
-            p.contentView = NSHostingView(rootView: SnapPreviewOverlayView())
+            p.contentView = SnapPreviewView(frame: CGRect(origin: .zero, size: insetRect.size))
             previewPanel = p
         }
 
         guard let previewPanel else { return }
-        previewPanel.setFrame(insetRect, display: true)
-        previewPanel.orderFrontRegardless()
+        previewPanel.setFrame(insetRect, display: true, animate: false)
+        // Keep the app and its separately drawn caption together above the outline.
+        // With no window number, .below relative to zero orders behind the whole level.
+        if movingSurfaceVisible {
+            previewPanel.level = .init(rawValue: NSWindow.Level.normal.rawValue + 1)
+            previewPanel.orderFrontRegardless()
+        } else {
+            previewPanel.level = .normal
+            previewPanel.order(.below, relativeTo: Int(preview.windowID))
+        }
     }
 
     private func startDragSnapMonitoring() {
@@ -362,7 +446,8 @@ public final class WindowSnapManager {
             }
         }
 
-        updateDragPreview(mouseLocationCocoa: NSEvent.mouseLocation)
+        updateDragPreview(mouseLocationCocoa: NSEvent.mouseLocation,
+                          windowID: candidate.windowID, bundleID: dragCandidateBundleID)
     }
 
     private func handleGlobalMouseUp() {
@@ -374,8 +459,9 @@ public final class WindowSnapManager {
             dragSawWindowMove = false
         }
 
-        if dragSawWindowMove, let win = dragCandidateWindow {
-            _ = commitDragSnapIfActive(window: win, bundleID: dragCandidateBundleID)
+        if dragSawWindowMove, let win = dragCandidateWindow,
+           let preview = takeDragPreview(at: NSEvent.mouseLocation, windowID: win.windowID) {
+            applySnapZone(preview.zone, to: win, bundleID: dragCandidateBundleID, screen: preview.screen)
         } else {
             cancelDragPreview()
         }
@@ -418,8 +504,8 @@ public final class WindowSnapManager {
         "\(win.pid)-\(win.windowID)-\(bundleID)"
     }
 
-    private func centeredRestoreAXFrame(on screen: NSScreen, bundleID: String) -> CGRect {
-        let maxAX = targetAXFrame(for: .maximized, on: screen, bundleID: bundleID)
+    private func centeredRestoreAXFrame(on screen: NSScreen, windowID: CGWindowID, bundleID: String) -> CGRect {
+        let maxAX = targetAXFrame(for: .maximized, on: screen, windowID: windowID, bundleID: bundleID)
         let w = (maxAX.width * 0.75).rounded()
         let h = (maxAX.height * 0.75).rounded()
         return CGRect(
@@ -432,7 +518,7 @@ public final class WindowSnapManager {
 
     private func isNearAnySnapZone(_ win: AXWindowInfo, on screen: NSScreen, bundleID: String) -> Bool {
         WindowSnapZone.allCases.contains { zone in
-            let expected = targetAXFrame(for: zone, on: screen, bundleID: bundleID)
+            let expected = targetAXFrame(for: zone, on: screen, windowID: win.windowID, bundleID: bundleID)
             return abs(win.axFrame.origin.x - expected.origin.x) < 12
                 && abs(win.axFrame.origin.y - expected.origin.y) < 12
                 && abs(win.axFrame.width - expected.width) < 12
@@ -440,24 +526,10 @@ public final class WindowSnapManager {
         }
     }
 
-    private func screenForMouse(_ point: NSPoint) -> NSScreen? {
-        NSScreen.screens.first(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(point) })
+    func screenForMouse(_ point: NSPoint) -> NSScreen? {
+        NSScreen.screens.first(where: { $0.frame.contains(point) })
+            ?? NSScreen.screens.first(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(point) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
-    }
-}
-
-private struct SnapPreviewOverlayView: View {
-    var body: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(.ultraThinMaterial)
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.20))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 2)
-            )
     }
 }

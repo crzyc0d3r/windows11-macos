@@ -44,6 +44,7 @@ public final class SystemControlsBridge {
     public var battery = BatteryStatus(percentage: 100, isCharging: false, isPluggedIn: true, present: false)
     public var stats = SystemStats(cpuPercent: 0, memoryUsedGB: 0, memoryTotalGB: 36)
 
+    @ObservationIgnored var periodicRefreshPaused = false
     private var timer: Timer?
     private let displayServicesHandle: UnsafeMutableRawPointer?
     private let getBrightnessFn: DisplayServicesGetBrightnessFn?
@@ -79,7 +80,8 @@ public final class SystemControlsBridge {
         refresh(forceBluetooth: true)
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refresh()
+                guard let self, !self.periodicRefreshPaused else { return }
+                self.refresh()
             }
         }
     }

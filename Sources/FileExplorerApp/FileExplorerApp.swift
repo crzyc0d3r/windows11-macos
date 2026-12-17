@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import FileExplorerChrome
 import FileExplorerCore
 import FileExplorerDesign
@@ -17,37 +18,34 @@ final class ExplorerWindowCoordinator {
 
     struct WindowSession: Identifiable {
         let id: UUID
-        let store: ExplorerStore
+        let workspace: ExplorerWorkspace
+        @MainActor var store: ExplorerStore { workspace.focused }
     }
 
     var activeStore: ExplorerStore? {
-        if let activeWindowID, let match = windows.first(where: { $0.id == activeWindowID }) {
+        if let activeWindowID,
+           let match = windows.first(where: { $0.id == activeWindowID && !$0.workspace.isEmpty }) {
             return match.store
         }
-        return windows.first?.store
+        return windows.first { !$0.workspace.isEmpty }?.store
     }
 
-    func registerPrimaryStoreIfNeeded(_ store: ExplorerStore) -> UUID {
-        if let existing = windows.first(where: { $0.store === store }) {
-            return existing.id
+    func activate(_ workspace: ExplorerWorkspace) {
+        guard !workspace.isEmpty else { return }
+        if let existing = windows.first(where: { $0.workspace === workspace }) {
+            activeWindowID = existing.id
+            return
         }
-        let session = WindowSession(id: UUID(), store: store)
+        let session = WindowSession(id: UUID(), workspace: workspace)
         windows.append(session)
         activeWindowID = session.id
-        return session.id
     }
 
     @discardableResult
     func createWindow(initialLocation: ExplorerLocation? = nil, detachedTab: ExplorerTab? = nil) -> WindowSession {
-        let store = ExplorerStore()
-        if let detachedTab {
-            store.tabs = [detachedTab]
-            store.activeTabID = detachedTab.id
-            store.refresh()
-        } else if let initialLocation {
-            store.navigate(to: initialLocation)
-        }
-        let session = WindowSession(id: UUID(), store: store)
+        let tab = detachedTab ?? ExplorerTab(location: initialLocation ?? .home)
+        let store = ExplorerStore(newWindowTab: tab)
+        let session = WindowSession(id: UUID(), workspace: ExplorerWorkspace(store: store))
         windows.append(session)
         activeWindowID = session.id
         return session
@@ -68,10 +66,11 @@ final class ExplorerWindowCoordinator {
         }
     }
 
-    func closeSession(id: UUID) {
-        windows.removeAll { $0.id == id }
-        if activeWindowID == id {
-            activeWindowID = windows.first?.id
+    func closeSession(for workspace: ExplorerWorkspace) {
+        guard let index = windows.firstIndex(where: { $0.workspace === workspace }) else { return }
+        let session = windows.remove(at: index)
+        if activeWindowID == session.id {
+            activeWindowID = windows.first { !$0.workspace.isEmpty }?.id
         }
     }
 }
@@ -79,7 +78,7 @@ final class ExplorerWindowCoordinator {
 final class ExplorerAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         ShellPresence.quitsWithLastWindow
-            && !ExplorerWindowCoordinator.shared.windows.contains { !$0.store.activeOperations.isEmpty }
+            && !ExplorerWindowCoordinator.shared.windows.contains { $0.workspace.hasPendingOperations }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -97,52 +96,32 @@ final class ExplorerAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct FileExplorerApp: App {
     @NSApplicationDelegateAdaptor(ExplorerAppDelegate.self) private var appDelegate
-    @State private var primaryStore: ExplorerStore
+    @State private var primaryWorkspace: ExplorerWorkspace
     @State private var coordinator = ExplorerWindowCoordinator.shared
     @Environment(\.openWindow) private var openWindow
 
     init() {
         Self.handleCLIIfRequested()
         // A shell update can reopen the tabs without changing the user's startup preference.
-        _primaryStore = State(initialValue: ExplorerStore(
+        _primaryWorkspace = State(initialValue: ExplorerWorkspace(store: ExplorerStore(
             restoreSessionOnce: CommandLine.arguments.contains("--restore-session")
-        ))
+        )))
     }
 
     var body: some Scene {
         WindowGroup(id: "main-explorer") {
-            MainExplorerWindowView(
-                store: primaryStore,
-                onMoveTabToNewWindow: { tab in
-                    detachTabToNewWindow(tab, from: primaryStore)
-                }
-            )
-            .onAppear {
-                let id = coordinator.registerPrimaryStoreIfNeeded(primaryStore)
-                coordinator.activeWindowID = id
-            }
+            explorerWindow(primaryWorkspace)
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 820)
         .commands {
-            ExplorerMenuCommands(coordinator: coordinator, primaryStore: primaryStore)
+            ExplorerMenuCommands(coordinator: coordinator, primaryStore: primaryWorkspace.focused)
         }
 
         WindowGroup(id: "detached-explorer", for: UUID.self) { $sessionID in
             if let sessionID,
                let session = coordinator.windows.first(where: { $0.id == sessionID }) {
-                MainExplorerWindowView(
-                    store: session.store,
-                    onMoveTabToNewWindow: { tab in
-                        detachTabToNewWindow(tab, from: session.store)
-                    }
-                )
-                .onAppear {
-                    coordinator.activeWindowID = session.id
-                }
-                .onDisappear {
-                    coordinator.closeSession(id: session.id)
-                }
+                explorerWindow(session.workspace)
             } else {
                 Text("Window closed")
                     .frame(width: 320, height: 180)
@@ -152,10 +131,32 @@ struct FileExplorerApp: App {
         .defaultSize(width: 1180, height: 760)
     }
 
-    private func detachTabToNewWindow(_ tab: ExplorerTab, from sourceStore: ExplorerStore) {
-        if sourceStore.tabs.count > 1 {
-            sourceStore.closeTab(id: tab.id)
+    private func explorerWindow(_ workspace: ExplorerWorkspace) -> some View {
+        MainExplorerWindowView(workspace: workspace) { tab in
+            detachTabToNewWindow(tab, from: workspace)
         }
+        .onAppear { coordinator.activate(workspace) }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard let window = note.object as? NSWindow,
+                  window === ExplorerDockHost.window(for: workspace) else { return }
+            coordinator.activate(workspace)
+        }
+        .onDisappear {
+            // The app delegate checks the primary session for running file
+            // operations before allowing the last window to terminate the app.
+            if workspace === primaryWorkspace && workspace.hasPendingOperations { return }
+            coordinator.closeSession(for: workspace)
+            // The primary scene can reopen after donating its entire tree.
+            // Reusing its old focus would display another window's panes.
+            if workspace === primaryWorkspace && workspace.isEmpty {
+                primaryWorkspace = ExplorerWorkspace(store: ExplorerStore(newWindowTab: ExplorerTab(location: .home)))
+            }
+        }
+    }
+
+    private func detachTabToNewWindow(_ tab: ExplorerTab, from workspace: ExplorerWorkspace) {
+        guard workspace.containsTab(tab.id), !workspace.hasPendingOperations,
+              workspace.closeTab(tab.id) else { return }
         let session = coordinator.createWindow(detachedTab: tab)
         openWindow(id: "detached-explorer", value: session.id)
     }
@@ -173,6 +174,12 @@ private struct ExplorerMenuCommands: Commands {
         focusedStore ?? coordinator.activeStore ?? primaryStore
     }
 
+    private var remoteLocation: Bool {
+        activeStore.activeTab.location.dockerLocation != nil || activeStore.activeTab.location == .tailscale
+    }
+
+    private var textEditor: NSTextView? { NSApp.keyWindow?.firstResponder as? NSTextView }
+
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Tab") {
@@ -187,14 +194,23 @@ private struct ExplorerMenuCommands: Commands {
             .keyboardShortcut("n", modifiers: .command)
 
             Button("New Folder") {
-                activeStore.newFolder()
+                if activeStore.activeTab.location.dockerLocation != nil {
+                    activeStore.requestDocker(.createFolder)
+                } else {
+                    activeStore.newFolder()
+                }
             }
             .keyboardShortcut("n", modifiers: [.command, .shift])
+            .disabled(activeStore.activeTab.location.urlIfFolder == nil && !activeStore.canRequestDocker(.createFolder))
 
-            if activeStore.tabs.count > 1 {
+            if activeStore.tabs.count > 1 || activeStore.workspace?.isSplit == true {
                 Divider()
                 Button("Close Tab") {
-                    activeStore.closeTab(id: activeStore.activeTabID)
+                    if let workspace = activeStore.workspace {
+                        workspace.closeTab(activeStore.activeTabID)
+                    } else {
+                        activeStore.closeTab(id: activeStore.activeTabID)
+                    }
                 }
                 .keyboardShortcut("w", modifiers: .command)
             }
@@ -202,10 +218,10 @@ private struct ExplorerMenuCommands: Commands {
             Divider()
 
             Button("Properties") {
-                if let item = activeStore.primarySelectedItem {
-                    activeStore.showProperties(for: item.url)
-                } else if let folderURL = activeStore.activeTab.location.urlIfFolder {
-                    activeStore.showProperties(for: folderURL)
+                if let url = activeStore.propertiesURL {
+                    activeStore.showProperties(for: url)
+                } else if (!activeStore.selectedThisPCItems.isEmpty || remoteLocation) && activeStore.settings.rightPaneMode != .details {
+                    activeStore.setRightPaneMode(.details)
                 }
             }
             .keyboardShortcut("i", modifiers: .command)
@@ -225,56 +241,67 @@ private struct ExplorerMenuCommands: Commands {
         }
 
         CommandGroup(replacing: .undoRedo) {
-            Button(activeStore.undoDescription.map { "Undo \($0)" } ?? "Undo") {
-                activeStore.undo()
+            Button(remoteLocation ? "Undo" : (activeStore.undoDescription.map { "Undo \($0)" } ?? "Undo")) {
+                if remoteLocation { textEditor?.undoManager?.undo() } else { activeStore.undo() }
             }
             .keyboardShortcut("z", modifiers: .command)
-            .disabled(!activeStore.canUndo)
+            .disabled(!remoteLocation && !activeStore.canUndo)
 
-            Button(activeStore.redoDescription.map { "Redo \($0)" } ?? "Redo") {
-                activeStore.redo()
+            Button(remoteLocation ? "Redo" : (activeStore.redoDescription.map { "Redo \($0)" } ?? "Redo")) {
+                if remoteLocation { textEditor?.undoManager?.redo() } else { activeStore.redo() }
             }
             .keyboardShortcut("z", modifiers: [.command, .shift])
-            .disabled(!activeStore.canRedo)
+            .disabled(!remoteLocation && !activeStore.canRedo)
         }
 
         CommandGroup(replacing: .pasteboard) {
             Button("Cut") {
-                activeStore.cutSelectedItems()
+                if remoteLocation, let textEditor { textEditor.cut(nil) } else { activeStore.cutSelectedItems() }
             }
             .keyboardShortcut("x", modifiers: .command)
-            .disabled(activeStore.selectedItems.isEmpty)
+            .disabled(!remoteLocation && !activeStore.canModifySelection)
 
             Button("Copy") {
-                activeStore.copySelectedItems()
+                if remoteLocation, let textEditor {
+                    textEditor.copy(nil)
+                } else if let peer = activeStore.selectedPeer {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(peer.ip, forType: .string)
+                } else {
+                    activeStore.copySelectedItems()
+                }
             }
             .keyboardShortcut("c", modifiers: .command)
-            .disabled(activeStore.selectedItems.isEmpty)
+            .disabled(!remoteLocation && activeStore.selectedItems.isEmpty)
 
             Button("Paste") {
-                activeStore.pasteIntoCurrentFolder()
+                if remoteLocation, let textEditor { textEditor.paste(nil) } else { activeStore.pasteIntoCurrentFolder() }
             }
             .keyboardShortcut("v", modifiers: .command)
-            .disabled(activeStore.clipboardPayload == nil)
+            .disabled(!remoteLocation && (activeStore.clipboardPayload == nil || activeStore.activeTab.location.urlIfFolder == nil))
 
             Button("Duplicate") {
                 activeStore.duplicateSelectedItems()
             }
             .keyboardShortcut("d", modifiers: .command)
-            .disabled(activeStore.selectedItems.isEmpty)
+            .disabled(!activeStore.canModifySelection)
 
             Button("Select All") {
-                activeStore.selectAll()
+                if remoteLocation { textEditor?.selectAll(nil) } else { activeStore.selectAll() }
             }
             .keyboardShortcut("a", modifiers: .command)
 
             Divider()
 
-            Button("Move to Trash") {
-                activeStore.deleteSelectedItems()
+            Button(activeStore.activeTab.location.dockerLocation == nil ? "Move to Trash" : "Delete permanently…") {
+                if activeStore.activeTab.location.dockerLocation != nil {
+                    if textEditor == nil { activeStore.requestDocker(.delete) }
+                } else {
+                    activeStore.deleteSelectedItems()
+                }
             }
             .keyboardShortcut(.delete, modifiers: .command)
-            .disabled(activeStore.selectedItems.isEmpty)
+            .disabled(!activeStore.canModifySelection && !activeStore.canRequestDocker(.delete))
         }
 
         // Add Explorer actions to the system View menu alongside its standard commands.
@@ -295,15 +322,25 @@ private struct ExplorerMenuCommands: Commands {
             Button("Toggle Details Pane") {
                 activeStore.setRightPaneMode(.details)
             }
+            .keyboardShortcut("p", modifiers: [.option, .shift])
 
             Button("Toggle Preview Pane") {
                 activeStore.setRightPaneMode(.preview)
             }
+            .keyboardShortcut("p", modifiers: .option)
 
             Divider()
 
             Button("Compact View") {
                 activeStore.toggleCompactView()
+            }
+
+            Button("Item Check Boxes") {
+                activeStore.toggleCheckboxes()
+            }
+
+            Button("File Name Extensions") {
+                activeStore.toggleFileExtensions()
             }
 
             Button("Show Hidden Files") {
@@ -350,6 +387,9 @@ private struct ExplorerMenuCommands: Commands {
             Button(ExplorerLocation.thisPC.displayTitle) {
                 activeStore.navigate(to: .thisPC)
             }
+
+            Button("Docker") { activeStore.navigate(to: .docker(.root)) }
+            Button("Tailscale") { activeStore.navigate(to: .tailscale) }
 
             Button("Gallery") {
                 activeStore.navigate(to: .gallery)

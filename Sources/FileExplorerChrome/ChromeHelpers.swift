@@ -18,15 +18,18 @@ extension FluentTheme {
 /// Transparent titlebar region that allows dragging the window and double-clicking to zoom.
 struct WindowDragArea: NSViewRepresentable {
     let controls: ExplorerWindowControls
+    @Environment(ExplorerWorkspace.self) private var workspace
 
     func makeNSView(context: Context) -> WindowDragNSView {
         let view = WindowDragNSView()
         view.controls = controls
+        view.workspace = workspace
         return view
     }
 
     func updateNSView(_ nsView: WindowDragNSView, context: Context) {
         nsView.controls = controls
+        nsView.workspace = workspace
     }
 }
 

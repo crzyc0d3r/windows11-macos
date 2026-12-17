@@ -33,10 +33,14 @@ enum ExplorerViewFormatting {
     }()
 
     static func displayName(for item: FileItem, showExtensions: Bool) -> String {
-        if showExtensions || item.isDirectory || item.isPackage || item.fileExtension.isEmpty {
+        if item.isDirectory || item.isPackage || item.fileExtension.isEmpty {
             return item.displayName
         }
         let extSuffix = ".\(item.fileExtension)"
+        if showExtensions {
+            // A macOS localized name can already have its extension hidden.
+            return item.displayName.lowercased().hasSuffix(extSuffix.lowercased()) ? item.displayName : item.name
+        }
         if item.displayName.lowercased().hasSuffix(extSuffix.lowercased()),
            item.displayName.count > extSuffix.count {
             return String(item.displayName.dropLast(extSuffix.count))
@@ -156,24 +160,44 @@ private final class URLDropCollector {
 
 // MARK: - Item Frame Preference Key (Marquee Selection)
 
-struct ItemFramePreferenceKey: PreferenceKey {
-    static let defaultValue: [URL: CGRect] = [:]
+typealias ItemFramePreferenceKey = CanvasItemFrames<URL>
 
-    static func reduce(value: inout [URL: CGRect], nextValue: () -> [URL: CGRect]) {
+struct CanvasItemFrames<ID: Hashable>: PreferenceKey {
+    static var defaultValue: [ID: CGRect] { [:] }
+
+    static func reduce(value: inout [ID: CGRect], nextValue: () -> [ID: CGRect]) {
         value.merge(nextValue()) { _, new in new }
     }
 }
 
 extension View {
     func reportItemFrame(url: URL, in coordinateSpace: String = "ContentCanvasSpace") -> some View {
+        reportItemFrame(id: url, in: coordinateSpace)
+    }
+
+    func reportItemFrame<ID: Hashable>(id: ID, in coordinateSpace: String) -> some View {
         background(
             GeometryReader { proxy in
                 Color.clear.preference(
-                    key: ItemFramePreferenceKey.self,
-                    value: [url: proxy.frame(in: .named(coordinateSpace))]
+                    key: CanvasItemFrames<ID>.self,
+                    value: [id: proxy.frame(in: .named(coordinateSpace))]
                 )
             }
         )
+    }
+}
+
+struct SelectionMarquee: View {
+    @Environment(\.fluentTheme) private var theme
+    let rect: CGRect
+
+    var body: some View {
+        Rectangle()
+            .fill(theme.palette.accentBlue.opacity(0.18))
+            .overlay(Rectangle().stroke(theme.palette.accentBlue.opacity(0.85), lineWidth: 1))
+            .frame(width: rect.width, height: rect.height)
+            .offset(x: rect.minX, y: rect.minY)
+            .allowsHitTesting(false)
     }
 }
 
@@ -446,10 +470,10 @@ struct InlineRenameField: NSViewRepresentable {
 
 @MainActor
 enum ItemInteractionHandler {
-    static func handleTap(item: FileItem, store: ExplorerStore, onFocusCanvas: () -> Void) {
+    static func handleTap(item: FileItem, store: ExplorerStore,
+                          clickCount: Int = NSApp.currentEvent?.clickCount ?? 1, onFocusCanvas: () -> Void) {
         onFocusCanvas()
         let flags = NSEvent.modifierFlags
-        let clickCount = NSApp.currentEvent?.clickCount ?? 1
 
         if clickCount >= 2 {
             store.openItem(item)

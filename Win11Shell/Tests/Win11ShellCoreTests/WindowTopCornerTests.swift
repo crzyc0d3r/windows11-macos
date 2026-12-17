@@ -55,6 +55,36 @@ struct WindowTopCornerTests {
         }
     }
 
+    @Test("Top-edge preview includes the caption and stops above the taskbar on either display")
+    func topEdgePreview() throws {
+        let primary = CGRect(x: 0, y: 0, width: 3840, height: 1600)
+        let laptop = CGRect(x: 3840, y: 557, width: 1800, height: 1169)
+        for screen in [primary, laptop] {
+            let inset: CGFloat = screen == laptop ? 38 : 0
+            let point = CGPoint(x: screen.midX, y: screen.maxY - 3)
+            let zone = try #require(WindowChromeGeometry.dragSnapZone(
+                forMouseCocoa: point, screenFrameCocoa: screen, visibleFrameCocoa: screen
+            ))
+            #expect(zone == .maximized)
+            for caption: CGFloat in [34, 0] {
+                let target = WindowChromeGeometry.snapAXFrame(
+                    for: zone, screenFrameCocoa: screen, visibleFrameCocoa: screen,
+                    primaryScreenHeight: primary.height, barHeight: caption, taskbarHeight: 48,
+                    safeAreaTopInset: inset
+                )
+                let outline = WindowChromeGeometry.snapOutlineFrame(
+                    forAXWindowFrame: target, primaryScreenHeight: primary.height,
+                    screenFrameCocoa: screen, visibleFrameCocoa: screen,
+                    safeAreaTopInset: inset, barHeight: caption, taskbarHeight: 48
+                )
+                #expect(outline.minX == screen.minX + 6)
+                #expect(outline.maxX == screen.maxX - 6)
+                #expect(outline.minY == screen.minY + 48 + 6)
+                #expect(outline.maxY == screen.maxY - (caption == 0 ? inset : 0) - 6)
+            }
+        }
+    }
+
     @Test("Integrated caption picker and shell keyboard snaps agree for every zone")
     func integratedPicker() {
         let screen = CGRect(x: -2560, y: -100, width: 2560, height: 1440)
@@ -76,7 +106,7 @@ struct WindowTopCornerTests {
                               height: bar.height + WindowChromeGeometry.nativeTopOverlap)
         for right in [false, true] {
             let expected: WindowChromeGeometry.WindowResizeEdge = right ? .topRight : .topLeft
-            for (dx, dy) in [(-3,-3), (0,0), (13,13), (4,17), (4,22), (4,28), (11,32), (10,36), (2,38)] {
+            for (dx, dy) in [(-3,-3), (0,0), (13,13), (4,17), (4,22), (4,28), (11,32), (10,33), (2,33)] {
                 let pt = CGPoint(x: right ? bar.maxX - CGFloat(dx) : bar.minX + CGFloat(dx), y: bar.minY + CGFloat(dy))
                 let click = WindowChromeGeometry.windowResizeEdge(
                     atAXPoint: pt, combinedFrameAX: bar.union(window), titleBarHeight: bar.height
@@ -134,7 +164,7 @@ struct WindowTopCornerTests {
         let frame = WindowChromeGeometry.resizeTrackingFrame(
             barCocoa: title, screenCocoa: screen, skirtHeight: 24, leftClipped: false, rightClipped: false
         )
-        #expect(frame == CGRect(x: -1600, y: 961, width: 804, height: 39))
+        #expect(frame == CGRect(x: -1600, y: 958, width: 804, height: 42))
         #expect(screen.contains(frame))
     }
 

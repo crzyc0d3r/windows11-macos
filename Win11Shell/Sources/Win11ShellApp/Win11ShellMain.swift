@@ -264,6 +264,19 @@ final class ShellCoordinator {
         self.snippingTool = snippingTool
         self.keyboardEngine = keyboardEngine
 
+        taskbar.snips.connect(snippingTool)
+        taskbar.onWindowSnapshot = { [weak windowBar] snapshots in
+            windowBar?.reconcileOverlays(with: snapshots)
+        }
+        taskbar.isMaximizedCaptionAtPoint = { [weak windowBar] point in
+            windowBar?.isMaximizedCaption(atAXPoint: point) == true
+        }
+        windowBar.onTitleDragEnded = { [weak taskbar] point in taskbar?.titleDragEnded(at: point) }
+        windowBar.snippingTool = snippingTool
+        keyboardEngine.consumeCaptureEscape = { [weak snippingTool] in
+            snippingTool?.consumeEscape() == true
+        }
+
         model.onLaunchSnippingTool = { [weak snippingTool] in
             snippingTool?.openEditorOrCapture()
         }
@@ -277,11 +290,13 @@ final class ShellCoordinator {
         windowSnap.onWindowFrameChanged = { [weak windowBar] in
             windowBar?.syncActiveWindow()
         }
-        windowBar.onInteractionStateChanged = { [weak model] active in
+        windowBar.onInteractionStateChanged = { [weak model, weak system, weak hoverPreview] active in
             model?.isUserInteractingWithWindow = active
+            system?.periodicRefreshPaused = active
+            if active { hoverPreview?.dismissImmediately() }
         }
-        windowBar.guardedMouseLocation = { [weak taskbar] point, draggingWindow in
-            taskbar?.guardedMouseLocation(point, draggingWindow: draggingWindow)
+        windowBar.guardedMouseLocation = { [weak taskbar] point, draggingWindow, deltaY in
+            taskbar?.guardedMouseLocation(point, draggingWindow: draggingWindow, deltaY: deltaY)
         }
 
         finderSuppressor.start()
