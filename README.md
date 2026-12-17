@@ -1,18 +1,27 @@
 # Windows 11 for macOS
 
-A Windows 11-style desktop shell and file manager for macOS, built in **Swift 6** with **SwiftUI** and **AppKit**. The two apps share window layout code in this repository and use native macOS APIs (`hidutil`, `CGEventTap`, and `AXUIElement`). No third-party packages or kernel extensions are required.
+This Swift 6 project gives macOS a Windows 11-style desktop. `Win11Shell.app`
+provides the taskbar, Start menu and keyboard shortcuts. `FileExplorer.app`
+provides the file browser. Both apps share window layout code and use SwiftUI,
+AppKit and native macOS APIs such as `hidutil`, `CGEventTap` and `AXUIElement`.
+Neither app requires third-party packages or kernel extensions.
 
-Designed to run with **System Integrity Protection (SIP) enabled** and switch cleanly between native macOS and the full Windows 11 environment using `./up` and `./down`.
+You need macOS 15 or newer and Xcode 16 or newer. The scripts work with
+System Integrity Protection enabled. Before installing, run `./up --dry-run`
+to review the planned changes to apps, system settings and keyboard mapping.
 
 ---
 
 ## Quick Start (`./up` & `./down`)
 
 ```bash
-# Enable the full custom Windows 11 desktop shell (snapshots your macOS settings first)
+# Save the current settings and enable the shell
 ./up
+```
 
-# Restore original macOS (Dock, top Menu Bar, Finder, and built-in keyboard mapping)
+To restore your saved settings later, run the following command.
+
+```bash
 ./down
 ```
 
@@ -47,6 +56,8 @@ The local build script signs each release ad hoc. After a rebuild, macOS may ask
 ---
 
 ## Shell Architecture & Features
+
+![Windows 11 for macOS workflow from Native macOS desktop to Restore saved macOS settings](docs/architecture.svg)
 
 ### 1. Windows 11 Taskbar & System Tray (`Win11Shell.app`)
 A full-width **48pt Acrylic/Mica taskbar** rendered per display (replaces Apple's hidden Dock, supports fullscreen auto-hide and optional taskbar auto-hide):
