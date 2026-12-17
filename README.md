@@ -6,6 +6,10 @@ provides the file browser. Both apps share window layout code and use SwiftUI,
 AppKit and native macOS APIs such as `hidutil`, `CGEventTap` and `AXUIElement`.
 Neither app requires third-party packages or kernel extensions.
 
+[![Start menu with pinned Mac apps and recommended files above the centered Windows-style taskbar](docs/screenshots/start-menu.png)](docs/screenshots/start-menu.png)
+
+[See more screenshots](#screenshots) of File Explorer, the taskbar and Snipping Tool.
+
 You need macOS 15 or newer and Xcode 16 or newer. The scripts work with
 System Integrity Protection enabled. Before installing, run `./up --dry-run`
 to review the planned changes to apps, system settings and keyboard mapping.
@@ -52,6 +56,41 @@ After running `./up` the first time, `./up` prints `--check-permissions` status.
 3. **Screen & System Audio Recording** enables color matching for window buttons, the temporary desktop cover, and live taskbar and `Alt+Tab` previews.
 
 The local build script signs each release ad hoc. After a rebuild, macOS may ask for the same permissions again.
+
+---
+
+## Screenshots
+
+These screenshots use a sample profile, files and devices. Select any image to open it at full size.
+
+### File Explorer
+
+Drag a tab to an edge of the file list to split a pane. Here, a second split
+keeps the folder grid on the left and stacks a file list above photos on the right.
+
+[![Three docked Explorer panes showing Studio Drive, Workspace and Photos](docs/screenshots/explorer-splits.png)](docs/screenshots/explorer-splits.png)
+
+| Large icons | Preview pane |
+|:---:|:---:|
+| [![Studio Drive folders and files in dark mode](docs/screenshots/explorer-icons.png)](docs/screenshots/explorer-icons.png) | [![A sunset image selected in the photo grid and enlarged in the Preview pane](docs/screenshots/explorer-preview.png)](docs/screenshots/explorer-preview.png) |
+| **Docker container** | **Tailscale devices** |
+| [![Files inside a Docker container with README.md selected and container details visible](docs/screenshots/explorer-docker.png)](docs/screenshots/explorer-docker.png) | [![Tailscale computers with online status and an option to browse shared folders](docs/screenshots/explorer-tailscale.png)](docs/screenshots/explorer-tailscale.png) |
+
+### Taskbar and window switching
+
+| System & Widgets | Quick Settings · `Win+A` | Taskbar settings |
+|:---:|:---:|:---:|
+| [![CPU, memory, battery and network status](docs/screenshots/widgets.png)](docs/screenshots/widgets.png) | [![Wi-Fi, Bluetooth, appearance, display brightness and volume controls](docs/screenshots/quick-settings.png)](docs/screenshots/quick-settings.png) | [![Taskbar alignment, auto-hide and window menu options](docs/screenshots/taskbar-settings.png)](docs/screenshots/taskbar-settings.png) |
+
+Use `Alt+Tab` to switch between individual windows, including multiple windows of the same app.
+
+[![Window switcher with Photos highlighted among four File Explorer windows](docs/screenshots/window-switcher.png)](docs/screenshots/window-switcher.png)
+
+### Snipping Tool
+
+| Rectangle capture · `Win+Shift+S` | Capture editor |
+|:---:|:---:|
+| [![A rectangular selection around five Gallery thumbnails with its pixel dimensions](docs/screenshots/snip-selection.png)](docs/screenshots/snip-selection.png) | [![A Gallery screenshot in the editor with drawing, cropping, text and save controls](docs/screenshots/snip-editor.png)](docs/screenshots/snip-editor.png) |
 
 ---
 
