@@ -8,7 +8,7 @@ Usage: ./up [OPTIONS]
 Initializes the 100% custom Windows 11 macOS environment (zero third-party apps):
   - Snapshots original macOS Dock, Menu Bar, and Finder state
   - Builds & installs FileExplorer.app and Win11Shell.app into /Applications
-  - Applies native hidutil Option <-> Command swap on the built-in keyboard
+  - Swaps Option and Command on built-in and Apple keyboards
   - Hides Apple's Dock, auto-hides the macOS top Menu Bar, and suppresses Finder
   - Installs a LaunchAgent for Win11Shell, launches the shell, and verifies liveness
 
@@ -96,7 +96,7 @@ if [[ "$DRY_RUN" == true ]]; then
     echo "[DRY RUN] 3. Build (rebuild=$REBUILD) and install: $SRC_SHELL_APP -> $DEST_SHELL_APP"
     echo "[DRY RUN] 4. Apply macOS defaults: NSFileViewer=$FE_BUNDLE_ID, QuitMenuItem=true, CreateDesktop=false, Dock hidden, _HIHideMenuBar=true"
     echo "[DRY RUN] 5. Install & bootstrap LaunchAgent: $LAUNCH_AGENT_PLIST (logs: $LOG_FILE)"
-    echo "[DRY RUN] 6. Restart Dock/SystemUIServer, quit Finder, ensure single Win11Shell & FileExplorer launch (hidutil swap auto-applies once Input Monitoring is granted)"
+    echo "[DRY RUN] 6. Restart Dock/SystemUIServer, quit Finder, ensure single Win11Shell & FileExplorer launch (keyboard layout applies once the event tap starts)"
     echo "[DRY RUN] 7. Verify Win11ShellApp liveness (1.5s) and print --check-permissions status"
     exit 0
 fi

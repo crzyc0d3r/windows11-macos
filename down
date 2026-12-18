@@ -7,7 +7,7 @@ Usage: ./down [OPTIONS]
 
 Cleanly tears down the custom Windows 11 environment and restores original macOS:
   - Unloads & removes the Win11Shell LaunchAgent
-  - Resets built-in keyboard hidutil Option <-> Command mapping
+  - Removes the shell's Option <-> Command swap on built-in and Apple keyboards
   - Quits Win11ShellApp and FileExplorerApp
   - Restores Dock, top Menu Bar, and Finder defaults from the pre-init backup snapshot
   - Unregisters & removes /Applications/Win11Shell.app and /Applications/FileExplorer.app
@@ -89,7 +89,7 @@ LEGACY_FINDER_BACKUP="$TARGET_HOME/Library/Application Support/FileExplorer/find
 if [[ "$DRY_RUN" == true ]]; then
     echo "[DRY RUN] Target user: $TARGET_USER ($TARGET_UID), home: $TARGET_HOME"
     echo "[DRY RUN] 1. Unload & remove LaunchAgent: $LAUNCH_AGENT_PLIST"
-    echo "[DRY RUN] 2. Reset built-in keyboard hidutil mapping: {\"UserKeyMapping\":[]}"
+    echo "[DRY RUN] 2. Remove the Option/Command swap on built-in and Apple keyboards"
     echo "[DRY RUN] 3. Quit Win11ShellApp and FileExplorerApp"
     echo "[DRY RUN] 4. Restore Dock, Finder, _HIHideMenuBar, NSFileViewer, CreateDesktop, QuitMenuItem from: $BACKUP_DIR"
     echo "[DRY RUN] 5. Unregister & remove /Applications apps (keep_apps=$KEEP_APPS)"
@@ -102,8 +102,15 @@ echo "1. Removing Win11Shell LaunchAgent..."
 run_as_user /bin/launchctl bootout "gui/$TARGET_UID/$SHELL_BUNDLE_ID" 2>/dev/null || true
 rm -f "$LAUNCH_AGENT_PLIST"
 
-echo "2. Resetting built-in keyboard hidutil modifier mapping..."
-run_as_user /usr/bin/hidutil property --matching '{"Built-In":true}' --set '{"UserKeyMapping":[]}' >/dev/null 2>&1 || true
+echo "2. Removing the shell keyboard layout..."
+SHELL_EXEC="$DEST_SHELL_APP/Contents/MacOS/Win11ShellApp"
+if [[ -x "$SHELL_EXEC" ]]; then
+    # Older shells only print the reset JSON and only mapped the built-in keyboard.
+    legacy_reset="$(run_as_user "$SHELL_EXEC" --hidutil-reset-json --apply)" || legacy_reset=""
+    if [[ "$legacy_reset" == '{"UserKeyMapping":[]}' ]]; then
+        run_as_user /usr/bin/hidutil property --matching '{"Built-In":true,"PrimaryUsagePage":1,"PrimaryUsage":6}' --set "$legacy_reset" >/dev/null 2>&1 || true
+    fi
+fi
 
 echo "3. Stopping Win11ShellApp and FileExplorerApp..."
 for bid in "$SHELL_BUNDLE_ID" "$FE_BUNDLE_ID"; do

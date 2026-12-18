@@ -46,6 +46,30 @@ struct KeyboardEngineTests {
         #expect(mappings.contains(["HIDKeyboardModifierMappingSrc": rightCmd, "HIDKeyboardModifierMappingDst": rightOpt]))
     }
 
+    @Test("Only internal and external Apple keyboard services use the Windows modifier layout")
+    func appleKeyboardTargets() {
+        #expect(HIDMappingGenerator.targetsKeyboard(usagePage: 1, usage: 6, builtIn: true, vendorID: 0))
+        #expect(HIDMappingGenerator.targetsKeyboard(usagePage: 1, usage: 6, builtIn: false, vendorID: 1452))
+        #expect(!HIDMappingGenerator.targetsKeyboard(usagePage: 1, usage: 6, builtIn: false, vendorID: 0x046d))
+        #expect(!HIDMappingGenerator.targetsKeyboard(usagePage: 1, usage: 2, builtIn: true, vendorID: 1452))
+        #expect(!HIDMappingGenerator.targetsKeyboard(usagePage: 12, usage: 6, builtIn: false, vendorID: 1452))
+    }
+
+    @Test("Reconnection is idempotent and cleanup preserves user mappings")
+    func reconnectAndRestore() throws {
+        let other: [[String: UInt64]] = [
+            ["HIDKeyboardModifierMappingSrc": 0x700000039, "HIDKeyboardModifierMappingDst": 0x700000029]
+        ]
+        let mapped = try #require(HIDMappingGenerator.updatedMappings(other, enabled: true))
+        #expect(mapped.count == 5)
+        #expect(HIDMappingGenerator.updatedMappings(mapped, enabled: true) == nil)
+        #expect(HIDMappingGenerator.updatedMappings(mapped, enabled: false) == other)
+        #expect(HIDMappingGenerator.updatedMappings(other, enabled: false) == nil)
+        let custom = [["HIDKeyboardModifierMappingSrc": UInt64(0x7000000E3), "HIDKeyboardModifierMappingDst": 0x7000000E0]]
+        #expect(HIDMappingGenerator.updatedMappings(custom, enabled: true) == nil)
+        #expect(HIDMappingGenerator.updatedMappings(custom, enabled: false) == nil)
+    }
+
     // MARK: - Global Win11 Hotkeys
 
     @Test("Global Windows 11 shortcuts emit expected ShellCommandActions and system remaps")

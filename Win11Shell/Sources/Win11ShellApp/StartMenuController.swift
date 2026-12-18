@@ -137,6 +137,7 @@ public final class StartMenuController {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, let panel = self.panel, panel.isVisible, event.window === panel,
                   !self.state.showPowerMenu else { return event }
+            if panel.selectAllInFocusedEditor(for: event) { return nil }
             return self.handleKeyDown(event)
         }
     }

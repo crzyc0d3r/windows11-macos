@@ -74,6 +74,10 @@ enum Win11ShellMain {
         }
 
         if args.contains("--hidutil-reset-json") {
+            if args.contains("--apply") {
+                KeyboardLayoutController.update(enabled: false)
+                return true
+            }
             print(HIDMappingGenerator.resetPropertyJSON())
             return true
         }
@@ -214,7 +218,7 @@ final class ShellCoordinator {
     private var didNormalizeWindows = false
     private var eventTapStarted = false
     private var mouseDragTapStarted = false
-    private var didApplyHIDSwap = false
+    private let keyboardLayout = KeyboardLayoutController()
     private var permissionTimer: Timer?
 
     init() {
@@ -332,11 +336,10 @@ final class ShellCoordinator {
                 eventTapStarted = true
                 system.eventTapActive = true
                 system.refreshPermissions()
-                Self.applyBuiltInHIDSwapAsync()
-                didApplyHIDSwap = true
+                keyboardLayout.start()
                 ShellLogger.log("CustomKeyboardEngine event tap started: true")
             } else if initialRun {
-                ShellLogger.log("CustomKeyboardEngine event tap started: false (waiting for Input Monitoring; built-in hidutil swap deferred)")
+                ShellLogger.log("CustomKeyboardEngine event tap started: false (waiting for Input Monitoring; keyboard layout deferred)")
             }
         }
 
@@ -362,50 +365,7 @@ final class ShellCoordinator {
         snippingTool.cancelCapture()
         keyboardEngine.stop()
         windowBar.stopMouseDragTap()
-        if didApplyHIDSwap {
-            Self.resetBuiltInHIDSwapSync()
-            didApplyHIDSwap = false
-        }
-    }
-
-    private static func resetBuiltInHIDSwapSync() {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/hidutil")
-        proc.arguments = [
-            "property",
-            "--matching", HIDMappingGenerator.builtInMatchingJSON(),
-            "--set", HIDMappingGenerator.resetPropertyJSON()
-        ]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        proc.waitUntilExit()
-    }
-
-    private static func applyBuiltInHIDSwapAsync() {
-        let matchingJSON = HIDMappingGenerator.builtInMatchingJSON()
-        let swapJSON = HIDMappingGenerator.builtInSwapPropertyJSON()
-        Task.detached(priority: .userInitiated) {
-            let proc = Process()
-            let errPipe = Pipe()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/hidutil")
-            proc.arguments = ["property", "--matching", matchingJSON, "--set", swapJSON]
-            proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = errPipe
-            do {
-                try proc.run()
-                proc.waitUntilExit()
-                if proc.terminationStatus == 0 {
-                    ShellLogger.log("Applied built-in hidutil Option<->Command swap")
-                } else {
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    ShellLogger.log("hidutil swap exited with status \(proc.terminationStatus): \(errMsg)")
-                }
-            } catch {
-                ShellLogger.log("Failed to run hidutil swap: \(error.localizedDescription)")
-            }
-        }
+        keyboardLayout.stop()
     }
 
     private func handleAction(_ action: ShellCommandAction) {

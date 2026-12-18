@@ -150,9 +150,24 @@ public final class CustomKeyboardEngine {
         case .suppress:
             return nil
         case .postSynthetic(let remapped, let keyDown, let autoRepeat):
+            if Self.translateSelectAll(event, to: remapped) {
+                return Unmanaged.passUnretained(event)
+            }
             Self.postSyntheticKey(remapped, keyDown: keyDown, isAutoRepeat: autoRepeat)
             return nil
         }
+    }
+
+    /// Deliver Select All to the original key event's responder, in order with
+    /// typing and focus changes. A Control+A event may already carry U+0001.
+    nonisolated static func translateSelectAll(_ event: CGEvent, to target: RemappedKeyEvent) -> Bool {
+        let flags = CGEventFlags(rawValue: target.flagsRaw)
+        guard target.keyCode == 0, event.getIntegerValueField(.keyboardEventKeycode) == 0,
+              flags.intersection(SoloWinTapDetector.relevantMask) == .maskCommand else { return false }
+        event.flags = flags
+        var character: UniChar = flags.contains(.maskAlphaShift) ? 0x41 : 0x61
+        event.keyboardSetUnicodeString(stringLength: 1, unicodeString: &character)
+        return true
     }
 
     private func processEventOnMain(

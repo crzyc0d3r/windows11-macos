@@ -3,7 +3,7 @@
 This Swift 6 project gives macOS a Windows 11-style desktop. `Win11Shell.app`
 provides the taskbar, Start menu and keyboard shortcuts. `FileExplorer.app`
 provides the file browser. Both apps share window layout code and use SwiftUI,
-AppKit and native macOS APIs such as `hidutil`, `CGEventTap` and `AXUIElement`.
+AppKit and native macOS APIs such as IOKit, `CGEventTap` and `AXUIElement`.
 Neither app requires third-party packages or kernel extensions.
 
 [![Start menu with pinned Mac apps and recommended files above the centered Windows-style taskbar](docs/screenshots/start-menu.png)](docs/screenshots/start-menu.png)
@@ -45,7 +45,7 @@ To restore your saved settings later, run the following command.
 On first run, `./up` saves a one-time backup snapshot to `~/Library/Application Support/HackedpleWin11/backup/` covering:
 - `com.apple.dock.plist` & `com.apple.finder.plist` (`CreateDesktop`, `QuitMenuItem`)
 - Global defaults (`_HIHideMenuBar`, `NSFileViewer`)
-- Built-in MacBook keyboard `hidutil` `Option ↔ Command` swap (`{"Built-In":true}`), reset cleanly by `./down` (`{"UserKeyMapping":[]}`)
+- The shell removes its Option and Command swap from the built-in keyboard and connected Apple keyboards when it quits or you run `./down`.
 - The `Win11Shell` LaunchAgent (`~/Library/LaunchAgents/com.hackedple.win11shell.plist`) and shell log (`~/Library/Logs/Win11Shell.log`), both removed along with `~/Library/Application Support/HackedpleWin11/` by `./down`
 
 ### macOS Permissions Checklist
@@ -156,12 +156,18 @@ A full-width **48pt Acrylic/Mica taskbar** rendered per display (replaces Apple'
 
 ## Native Keyboard Engine & Window Switching
 
-### Modifier Layout (`hidutil` + `CGEventTap`)
-On the built-in MacBook keyboard, macOS's native `/usr/bin/hidutil` swaps `Option ↔ Command` at the HID driver layer (`{"Built-In":true}`) so **both the built-in keyboard and external PC keyboards share identical physical modifier positions**:
+### Modifier layout
 
-```text
-[ Ctrl ] [ Win ] [ Alt ] [ Space ]
-```
+| Apple keyboard | PC keyboard | Example |
+|---|---|---|
+| Control | Ctrl | Press `Control+A` to select all text in the focused field. |
+| Option | Windows | Tap Option to open Start or press `Option+E` to open Explorer. |
+| Command | Alt | Hold Command and tap Tab to cycle through windows. Add Shift to cycle backward. Release Command to switch. |
+
+Win11Shell applies this layout to the built-in keyboard and external Apple keyboards
+when its keyboard handler starts, when a keyboard connects and after wake.
+PC keyboards keep their existing layout. A conflicting custom Option or Command
+mapping takes precedence.
 
 `Win11Shell`'s custom `CGEventTap` engine (`CustomKeyboardEngine`) handles all remapping and shortcuts natively in-process:
 - **Non-terminal apps**: `Ctrl+<key>` shortcuts map to macOS `Cmd+<key>` (`Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Ctrl+Z`, `Ctrl+Y` → Redo, `Ctrl+F`, `Ctrl+T`, `Ctrl+W`, etc.), while `Ctrl+Tab` stays native for switching tabs.

@@ -1,4 +1,5 @@
 import AppKit
+@testable import FileExplorerApp
 @testable import FileExplorerChrome
 import FileExplorerCore
 @testable import FileExplorerViews
@@ -53,6 +54,32 @@ extension ExplorerTitleGestureTests {
 
     private final class CanvasPanel: NSPanel {
         override var isKeyWindow: Bool { true }
+    }
+
+    @Test("Select All targets the focused field and returns to files when editing ends")
+    func selectAllInTextField() throws {
+        _ = NSApplication.shared
+        let store = ExplorerStore.makeSnapshotPreviewStore()
+        store.navigate(to: .folder(URL(fileURLWithPath: "/")))
+        let first = try #require(store.currentItems.first?.url)
+        store.selectItem(url: first)
+        let commands = ExplorerMenuCommands(coordinator: ExplorerWindowCoordinator(), primaryStore: store)
+        let window = CanvasPanel(
+            contentRect: NSRect(x: -20000, y: -20000, width: 300, height: 60),
+            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+        )
+        let field = NSTextField(string: "Design notes")
+        window.contentView = field
+        try #require(window.makeFirstResponder(field))
+        let editor = try #require(window.firstResponder as? NSTextView)
+        editor.setSelectedRange(NSRange(location: 2, length: 0))
+        commands.selectAll(in: window)
+        #expect(editor.selectedRange() == NSRange(location: 0, length: field.stringValue.utf16.count))
+        #expect(store.activeTab.selectedURLs == [first])
+
+        try #require(window.makeFirstResponder(nil))
+        commands.selectAll(in: window)
+        #expect(store.activeTab.selectedURLs == Set(store.currentItems.map(\.url)))
     }
 
     @Test("The View menu changes the rendered file layout and retains selection")

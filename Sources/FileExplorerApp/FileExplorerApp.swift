@@ -164,7 +164,7 @@ struct FileExplorerApp: App {
 
 // MARK: - macOS Menu Bar Commands
 
-private struct ExplorerMenuCommands: Commands {
+struct ExplorerMenuCommands: Commands {
     let coordinator: ExplorerWindowCoordinator
     let primaryStore: ExplorerStore
     @Environment(\.openWindow) private var openWindow
@@ -179,6 +179,14 @@ private struct ExplorerMenuCommands: Commands {
     }
 
     private var textEditor: NSTextView? { NSApp.keyWindow?.firstResponder as? NSTextView }
+
+    func selectAll(in window: NSWindow?) {
+        if let editor = window?.firstResponder as? NSTextView {
+            editor.selectAll(nil)
+        } else if !remoteLocation {
+            activeStore.selectAll()
+        }
+    }
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -287,7 +295,7 @@ private struct ExplorerMenuCommands: Commands {
             .disabled(!activeStore.canModifySelection)
 
             Button("Select All") {
-                if remoteLocation { textEditor?.selectAll(nil) } else { activeStore.selectAll() }
+                selectAll(in: NSApp.keyWindow)
             }
             .keyboardShortcut("a", modifiers: .command)
 

@@ -8,6 +8,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import Vision
 import Win11ShellCore
+import Win11ShellUI
 
 @MainActor
 @Observable
@@ -1207,6 +1208,7 @@ public final class SnippingToolController {
             guard let self, let panel = self.editorPanel, panel.isKeyWindow else {
                 return event
             }
+            if panel.selectAllInFocusedEditor(for: event) { return nil }
             let flags = event.modifierFlags.intersection([.command, .shift, .control, .option])
             let isTypingText = self.editorState.isEditingText || (panel.firstResponder is NSTextView)
             if isTypingText {
