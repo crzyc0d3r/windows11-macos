@@ -8,7 +8,7 @@ Neither app requires third-party packages or kernel extensions.
 
 [![Start menu with pinned Mac apps and recommended files above the centered Windows-style taskbar](docs/screenshots/start-menu.png)](docs/screenshots/start-menu.png)
 
-[See more screenshots](#screenshots) of File Explorer, the taskbar and Snipping Tool.
+[Screenshots](#screenshots) · [Remote files over Tailscale](#remote-files-over-tailscale) · [Keyboard shortcuts](#global-windows-11-shortcuts)
 
 You need macOS 15 or newer and Xcode 16 or newer. The scripts work with
 System Integrity Protection enabled. Before installing, run `./up --dry-run`
@@ -42,11 +42,9 @@ To restore your saved settings later, run the following command.
 
 ### What `./up` Snapshots & `./down` Restores
 
-On first run, `./up` saves a one-time backup snapshot to `~/Library/Application Support/HackedpleWin11/backup/` covering:
-- `com.apple.dock.plist` & `com.apple.finder.plist` (`CreateDesktop`, `QuitMenuItem`)
-- Global defaults (`_HIHideMenuBar`, `NSFileViewer`)
-- The shell removes its Option and Command swap from the built-in keyboard and connected Apple keyboards when it quits or you run `./down`.
-- The `Win11Shell` LaunchAgent (`~/Library/LaunchAgents/com.hackedple.win11shell.plist`) and shell log (`~/Library/Logs/Win11Shell.log`), both removed along with `~/Library/Application Support/HackedpleWin11/` by `./down`
+On first run, `./up` saves a one-time backup in `~/Library/Application Support/HackedpleWin11/backup/`. It includes the Dock and Finder preferences and the global `_HIHideMenuBar` and `NSFileViewer` settings.
+
+When you quit Win11Shell or run `./down`, the shell removes its Option and Command swap from the built-in keyboard and connected Apple keyboards. Running `./down` also restores the saved preferences and removes the LaunchAgent, shell log and backup directory.
 
 ### macOS Permissions Checklist
 
@@ -139,18 +137,41 @@ A full-width **48pt Acrylic/Mica taskbar** rendered per display (replaces Apple'
 ### 5. Windows 11 File Explorer (`FileExplorer.app`)
 - **Home** has a **Filter** menu for Word, Excel, PowerPoint, images, PDFs and videos. Filtering affects Favorites and Recent, keeps Quick access visible and resets when you leave Home. Choose **All file types** to clear it. Drag from empty space across any of the three sections to select items. Shrinking the rectangle removes items from the selection. The same file in Favorites and Recent counts once. **… → Options** opens Folder Options & Appearance on Home and in folders.
 - **This PC** supports single-click selection for folders, drives, cloud locations and Network. Use Shift to select a range, Command to toggle a tile, and Return or a double-click to open it. Click empty space to clear selection. The single-click-to-open preference is honored.
-- **This PC → Docker** lists running local containers as drives. Create files and folders with **New**, double-click a text file to edit and save with Command+S, or right-click to rename, move, copy or delete an item. Use Cut, Copy and Paste within a drive. Drag, paste or **Import** local files and folders into a container. **Copy to Mac** exports a file or folder. Transfers stop if the destination name is already in use.
+- **This PC → Docker** lists running local containers as drives. Create files and folders with **New**, double-click a text file to edit and save with `Ctrl+S`, or right-click to rename, move, copy or delete an item. Use Cut, Copy and Paste within a drive. Drag, paste or **Import** local files and folders into a container. **Copy to Mac** exports a file or folder. Transfers stop if the destination name is already in use.
 - **Docker writes** use the container’s configured user. Changes inside writable bind mounts and volumes affect the underlying files. Deletion requires confirmation and bypasses Trash. The editor supports UTF-8 files up to 4 MiB and checks for changes before saving. Browsing requires `/bin/sh`, writes require common Unix file utilities, and folder imports require `tar` in the container. Explorer uses the existing local Docker CLI and socket and does not start Docker or containers.
-- **Tailscale** in the sidebar lists other machines visible to the local Tailscale client. Expand it or open the page to see status and filter by name, IP address or operating system. Select a machine and choose **Browse shares…** to connect to SMB file shares through macOS. The remote machine must be online, allow SMB access and have file sharing enabled. macOS handles sign-in and share selection. Explorer opens the selected shares in tabs. Discovery reads local status and never connects to peers automatically.
+- **[Tailscale](#remote-files-over-tailscale)** lists machines by name, IP address and operating system. Choose **Remote files…** for the Explorer helper or **Browse shares…** for SMB shares.
 - **Window controls** share the 40-point tab row. Drag the free space to move the window, double-click to maximize or restore, or hover over maximize to select a Snap Layout. Tabs support drag-and-drop reordering and moving to a new window.
 - **Docking tabs and windows** lets you split any pane repeatedly. To split a pane that has only one tab, first open another with **+**. Drag a tab label into the file list, towards its top, bottom, left or right edge. Release when the preview highlights the half you want. Repeat within any resulting pane. You can also move a tab from another pane or window. To dock an entire window with all its tabs and splits, drag the empty part of its title bar to a pane edge in another Explorer window. Drag a divider to resize the panes.
 - **Managing panes** works from each pane’s tab strip. Right-click a tab to choose a split direction, or drop it in another pane’s center or tab strip to join that group. Closing the last tab in a pane removes its divider. **Merge tabs** puts all groups back on one strip. The address bar, commands and inspector follow the focused pane. Restoring a saved session reopens all tabs on one strip.
 - **Dragging** moves Explorer with the pointer. A snap preview appears behind the window only at a screen edge. Releasing at the upper edge maximizes Explorer without starting a native desktop drag. Launching Explorer with `--restore-session` reopens the saved tabs once and keeps the normal startup preference.
 - **Navigation** uses a 48-point address row with breadcrumbs, an editable path and scoped search. The sidebar shows pinned folders and mounted drives. Use Up at a drive root to return to **This PC**.
-- **View** offers Extra large, Large, Medium and Small icons, List, Details, Tiles and Content. **Small icons** arranges items in rows across the window. **List** fills columns from top to bottom. Choose **View → Details pane** (Option+Shift+P) for file information or **View → Preview pane** (Option+P) for previews. **View → Show** controls the navigation pane, compact spacing, item check boxes, file name extensions and hidden items.
+- **View** offers Extra large, Large, Medium and Small icons, List, Details, Tiles and Content. **Small icons** arranges items in rows across the window. **List** fills columns from top to bottom. Choose **View → Details pane** (`Alt+Shift+P`) for file information or **View → Preview pane** (`Alt+P`) for previews. **View → Show** controls the navigation pane, compact spacing, item check boxes, file name extensions and hidden items.
 - **Destinations** include Home, This PC, Gallery, Network and Trash. Drive names come from macOS.
 - **Compress to** appears in the right-click and **…** menus. Select files or folders and choose ZIP, 7z or TAR. **Additional options…** lets you set the name, destination, format, method and compression level where supported. Explorer uses the built-in macOS `ditto` and `tar` tools. Choose **Extract all** to unpack an archive.
 - **File operations** include live `DispatchSource` watching, asynchronous copy and move, Undo/Redo and bidirectional `NSPasteboard` cut/copy/paste.
+
+---
+
+## Remote files over Tailscale
+
+Open **Tailscale** in the File Explorer sidebar and select an online machine. Explorer reads the local Tailscale device list and waits for you to choose a connection.
+
+| What you want to open | How to connect |
+|---|---|
+| Linux files | Choose **Remote files…**, enter the Linux SSH user and port, then click **Connect**. Select the host under **File systems**. |
+| A WSL 2 distribution | Select the **Windows** machine. Use the Linux account and the port forwarded to that distribution. Explorer suggests `2222`. |
+| A running Docker container | Connect to its Linux host and choose the container under **File systems**. The host helper needs access to the configured Docker socket. |
+| A Proxmox or KVM/libvirt guest | Connect to the host, choose a VM or container under **Guests**, then select its Tailscale machine. Each guest needs its own helper and SSH login. |
+| An existing SMB share | Choose **Browse shares…**. macOS handles sign-in and opens the selected shares in Explorer tabs. No helper is required. |
+
+### Set up the Explorer helper
+
+1. Follow the [Linux and WSL 2 setup guide](docs/remote-files.md) to install the helper as an OpenSSH subsystem. The desktop installer leaves remote machines untouched.
+2. Choose the folder to expose. Use `-root /` for the whole filesystem accessible to the SSH account. Verify the server’s host key on your Mac before connecting.
+3. Start with read-only access. Choose **Download…** to copy files or folders to your Mac. Use **Open as text** to read UTF-8 files up to 4 MiB.
+4. To allow changes, add `-write` to the subsystem configuration, reload OpenSSH and reconnect. Use **New**, **Upload…**, **Save** and **Manage** to create, upload, edit, rename, copy, move or delete items.
+
+**Remote deletes are permanent.** Changes to files on a container’s writable bind mounts also affect the host. See the [Docker and guest setup instructions](docs/remote-files.md#optional-docker-and-linux-guest-access) before enabling these options.
 
 ---
 
@@ -227,15 +248,17 @@ mapping takes precedence.
 ├── up                              # Full 100% custom Windows 11 environment initializer
 ├── down                            # Full restore to original macOS
 ├── Package.swift                   # FileExplorer Swift 6 package
+├── remote/                         # Optional Linux and WSL 2 OpenSSH helper
 ├── Sources/FileExplorer*           # Windows 11 File Explorer app modules
 ├── Tests/FileExplorerCoreTests/    # FileExplorer unit tests
 ├── Win11Shell/
 │   ├── Package.swift               # Win11Shell Swift 6 package
-│   ├── Sources/Win11ShellCore/     # Config, hidutil mapping, keyboard remapper, geometry, close policy, app catalog
+│   ├── Sources/Win11ShellCore/     # Config, HID mapping, keyboard remapper, geometry, close policy, app catalog
 │   ├── Sources/Win11ShellApp/      # Taskbar, Start Menu, Quick Settings, Calendar, Alt+Tab, Snap Manager, Per-Window Bar, Bridges
 │   └── Tests/Win11ShellCoreTests/  # Win11ShellCore & KeyboardEngine unit tests
 └── scripts/
     ├── build-app.sh                # Builds signed build/FileExplorer.app
+    ├── build-remote.sh             # Tests and cross-compiles the optional Linux helper
     ├── build-win11shell.sh         # Builds signed build/Win11Shell.app
     ├── up.sh                       # Delegates to ../up
     └── down.sh                     # Delegates to ../down
@@ -247,7 +270,7 @@ mapping takes precedence.
 
 - **macOS 15.0+** (Apple Silicon / Intel)
 - **Swift 6.0+** / **Xcode 16+**
-- **Zero external dependencies** (no Homebrew packages or third-party tools required)
+- The desktop apps build with the macOS SDK alone. Building the optional remote helper requires **Go 1.25+**.
 
 ```bash
 # Test Win11ShellCore & KeyboardEngine, then build Win11Shell.app
@@ -265,3 +288,10 @@ swift test
 ```
 
 Docker and Tailscale are optional integrations. The default tests use local fixtures. Set `FILE_EXPLORER_TEST_DOCKER=1` or `FILE_EXPLORER_TEST_TAILSCALE=1` to include live discovery. The separate Docker write test runs only when `FILE_EXPLORER_DOCKER_FIXTURE_ID` is the full ID of a disposable test container named with the prefix `explorer-rw-test-`. It uses a unique folder under `/tmp` inside that container.
+
+With Go 1.25 or later, run the remote file transfer tests against a temporary local folder without connecting to any machines.
+
+```sh
+./scripts/build-remote.sh
+FILE_EXPLORER_TEST_REMOTE_HELPER="$PWD/build/remote/explorer-files" swift test --filter Remote
+```

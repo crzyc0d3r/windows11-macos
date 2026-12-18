@@ -126,6 +126,10 @@ struct CommandBarView: View {
     private var tailscaleActions: some View {
         let peer = store.selectedPeer
         return HStack(spacing: 4) {
+            CommandBarTextButton(title: "Remote files…", systemName: "folder.badge.gearshape",
+                                 isEnabled: peer.map { store.canBrowseFiles(of: $0) } ?? false) {
+                if let peer { store.browseFiles(of: peer) }
+            }
             CommandBarTextButton(title: "Browse shares…", systemName: "externaldrive.connected.to.line.below",
                                  isEnabled: peer?.smbURL != nil && store.connectingPeerID == nil) {
                 if let peer { store.browseShares(of: peer) }
@@ -496,6 +500,10 @@ struct CommandBarView: View {
             menu.addItem(.separator())
         } else if store.activeTab.location == .tailscale {
             let peer = store.selectedPeer
+            menu.addItem(makeActionItem(title: "Remote files…", systemImage: "folder.badge.gearshape",
+                                        isEnabled: peer.map { store.canBrowseFiles(of: $0) } ?? false) {
+                if let peer { store.browseFiles(of: peer) }
+            })
             menu.addItem(makeActionItem(title: "Copy DNS name", isEnabled: peer?.dnsName != nil) {
                 if let name = peer?.dnsName { copyString(name) }
             })

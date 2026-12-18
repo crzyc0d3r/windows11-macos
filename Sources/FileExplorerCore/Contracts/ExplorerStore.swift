@@ -39,6 +39,7 @@ public final class ExplorerStore {
         didSet {
             if activeTabID != oldValue {
                 selectedPeerID = nil
+                remotePeer = nil
                 pendingDockerPaste = []
                 docker.selectedEntry = nil
                 docker.requestedAction = nil
@@ -64,6 +65,7 @@ public final class ExplorerStore {
     package var pendingDockerPaste: [URL] = []
     package internal(set) var tailscale: TailscaleBrowser
     package var selectedPeerID: String?
+    package var remotePeer: TailscalePeer?
     package internal(set) var connectingPeerID: String?
     public var cloudLocations: [VolumeInfo] = []
     public var pinnedFolders: [PinnedFolder] {
@@ -2229,7 +2231,10 @@ public final class ExplorerStore {
     // MARK: - Internal Helpers
 
     private func triggerRefresh() {
-        if activeTab.location != .tailscale { selectedPeerID = nil }
+        if activeTab.location != .tailscale {
+            selectedPeerID = nil
+            remotePeer = nil
+        }
         if activeTab.location.dockerLocation != docker.directory {
             pendingDockerPaste = []
             docker.selectedEntry = nil

@@ -54,6 +54,11 @@ package final class TailscaleBrowser {
         }
     }
 
+    package func isCurrent(_ peer: TailscalePeer) -> Bool {
+        isConnected && peer.online && TailscaleClient.validAddress(peer.ip)
+            && peers.contains { $0.id == peer.id && $0.online && $0.ip == peer.ip }
+    }
+
     package func filteredPeers(matching text: String) -> [TailscalePeer] {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return peers }

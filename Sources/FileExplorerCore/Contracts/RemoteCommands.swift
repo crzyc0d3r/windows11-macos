@@ -46,6 +46,16 @@ extension ExplorerStore {
         selectedPeerID = peer.id
     }
 
+    package func canBrowseFiles(of peer: TailscalePeer) -> Bool {
+        !snapshotMode && tailscale.isCurrent(peer)
+    }
+
+    package func browseFiles(of peer: TailscalePeer) {
+        guard canBrowseFiles(of: peer) else { return }
+        revealPeer(peer)
+        remotePeer = peer
+    }
+
     package func browseShares(of peer: TailscalePeer) {
         guard !snapshotMode else { return }
         Task { await connectToPeer(peer, mount: NetworkShare.mount) }

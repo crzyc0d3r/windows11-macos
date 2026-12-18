@@ -4,7 +4,7 @@ import FileExplorerDesign
 import SwiftUI
 
 struct TailscaleView: View {
-    let store: ExplorerStore
+    @Bindable var store: ExplorerStore
     let onFocusCanvas: () -> Void
     @Environment(\.fluentTheme) private var theme
     @State private var hovered: String?
@@ -42,7 +42,7 @@ struct TailscaleView: View {
                                 row(peer, wide: wide).id(peer.id)
                                 Divider().padding(.leading, 12)
                             }
-                            Text("Browse shares opens the machine’s SMB file shares. The machine must have file sharing enabled.")
+                            Text("Remote files connects to the Explorer helper over SSH. Browse shares opens SMB file shares.")
                                 .font(.system(size: 12))
                                 .foregroundStyle(theme.palette.textSecondary)
                                 .padding(.vertical, 16)
@@ -58,6 +58,9 @@ struct TailscaleView: View {
         }
         .foregroundStyle(theme.palette.textPrimary)
         .background(theme.palette.contentCanvas)
+        .sheet(item: $store.remotePeer) { peer in
+            RemoteFilesSheet(peer: peer, browser: browser)
+        }
         .task { await browser.monitor() }
     }
 
@@ -159,6 +162,8 @@ struct TailscaleView: View {
         )
         .onHover { hovered = $0 ? peer.id : nil }
         .contextMenu {
+            Button("Remote files…") { store.browseFiles(of: peer) }
+                .disabled(!store.canBrowseFiles(of: peer))
             Button("Browse shares…") { store.browseShares(of: peer) }.disabled(!canBrowse)
             Divider()
             ForEach(peer.addresses, id: \.self) { address in

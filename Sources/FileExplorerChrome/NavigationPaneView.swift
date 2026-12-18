@@ -205,6 +205,8 @@ public struct NavigationPaneView: View {
                     ) { store.revealPeer(peer) }
                     .help("\(peer.name) · \(peer.ip) · \(peer.online ? "Online" : "Offline")")
                     .contextMenu {
+                        Button("Remote files…") { store.browseFiles(of: peer) }
+                            .disabled(!store.canBrowseFiles(of: peer))
                         Button("Browse shares…") { store.browseShares(of: peer) }
                             .disabled(peer.smbURL == nil || store.connectingPeerID != nil)
                         Button("Copy IP address") {
